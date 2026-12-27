@@ -1,27 +1,32 @@
-//! Differential forms: exterior algebra, wedge product, pullback, exterior derivative.
+//! Constant-coefficient differential forms on `Rⁿ`: the exterior algebra
+//! at one point.
+//!
+//! **Convention.** A k-form is stored by its `C(n, k)` coefficients
+//! `ω_I` on the basis `dx_I = dx_{i₁} ∧ … ∧ dx_{i_k}`, `i₁ < … < i_k`,
+//! with multi-indices `I` in lexicographic order (0-based). For `n = 3`,
+//! `k = 2` the order is `dx₀∧dx₁, dx₀∧dx₂, dx₁∧dx₂`.
 
-use nalgebra::DVector;
-use serde::{Serialize, Deserialize};
+use nalgebra::{DMatrix, DVector};
+use serde::{Deserialize, Serialize};
 
-/// A differential k-form on R^n at a point.
-/// A k-form is an alternating multilinear map (R^n)^k -> R.
-/// We represent it by its components as an array of index-value pairs.
+/// A k-form on `Rⁿ` with constant coefficients (see module docs for the
+/// basis order).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DifferentialForm {
-    /// The degree k of the form (0-form = function, 1-form = covector, etc.)
+    /// Degree `k`.
     pub degree: usize,
-    /// The dimension n of the ambient space.
+    /// Ambient dimension `n`.
     pub ambient_dimension: usize,
-    /// Components indexed by increasing k-tuples.
-    /// For a k-form on R^n, there are C(n,k) components.
-    /// Indices stored as a flat array in lexicographic order of k-tuples.
+    /// `C(n, k)` coefficients in lexicographic multi-index order. When
+    /// `k > n` (only produced by [`wedge`]) the vector is empty: the zero
+    /// form.
     pub components: Vec<f64>,
-    /// The base point (where the form lives).
+    /// Optional base point (carried along, never used in computation).
     pub base_point: Option<DVector<f64>>,
 }
 
 impl DifferentialForm {
-    /// Create a zero k-form on R^n.
+    /// The zero k-form on `Rⁿ` (`C(n, k)` zeros; none if `k > n`).
     pub fn zero(degree: usize, ambient_dimension: usize) -> Self {
         let num_components = binomial(ambient_dimension, degree);
         Self {
@@ -32,23 +37,40 @@ impl DifferentialForm {
         }
     }
 
-    /// Create a k-form from components.
+    /// A k-form from its coefficients.
+    ///
+    /// # Panics
+    /// If `components.len() != C(n, k)`.
     pub fn from_components(degree: usize, ambient_dimension: usize, components: Vec<f64>) -> Self {
         let expected = binomial(ambient_dimension, degree);
-        assert_eq!(components.len(), expected, "Wrong number of components: expected {}, got {}", expected, components.len());
-        Self { degree, ambient_dimension, components, base_point: None }
+        assert_eq!(
+            components.len(),
+            expected,
+            "Wrong number of components: expected {}, got {}",
+            expected,
+            components.len()
+        );
+        Self {
+            degree,
+            ambient_dimension,
+            components,
+            base_point: None,
+        }
     }
 
-    /// Create a k-form at a specific point.
+    /// Attach a base point.
     pub fn at_point(mut self, point: DVector<f64>) -> Self {
         self.base_point = Some(point);
         self
     }
 
-    /// Evaluate the k-form on k tangent vectors.
-    /// For a 0-form, returns the single component.
-    /// For a 1-form, applies the covector to a vector.
-    /// For a k-form, computes the alternating sum.
+    /// `ω(v₁, …, v_k) = Σ_I ω_I · det[(v_j)_{i_r}]_{r,j}`.
+    ///
+    /// A 0-form returns its single coefficient. Cost O(C(n,k) · k! · k).
+    ///
+    /// # Panics
+    /// If `vectors.len() != k`, any vector is shorter than `n`, or a 0-form
+    /// has no coefficient (`k > n` cannot occur for `k = 0`).
     pub fn evaluate(&self, vectors: &[DVector<f64>]) -> f64 {
         assert_eq!(vectors.len(), self.degree);
         if self.degree == 0 {
@@ -56,19 +78,16 @@ impl DifferentialForm {
         }
 
         let indices = k_combinations(self.ambient_dimension, self.degree);
+        let perms = permutations(self.degree);
         let mut result = 0.0;
         for (comp_idx, combo) in indices.iter().enumerate() {
-            // Determinant of the submatrix formed by taking rows from combo and columns from vectors
             let mut det_sum = 0.0;
-            let perms = permutations(self.degree);
             for perm in &perms {
-                let mut sign = 1.0;
-                let mut prod = 1.0;
-                for (i, &p) in perm.iter().enumerate() {
-                    prod *= vectors[p][combo[i]];
-                    sign *= if is_even_permutation(perm) { 1.0 } else { -1.0 };
-                }
-                // Only need sign once per permutation
+                let prod: f64 = perm
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| vectors[p][combo[i]])
+                    .product();
                 let s = if is_even_permutation(perm) { 1.0 } else { -1.0 };
                 det_sum += s * prod;
             }
@@ -77,35 +96,58 @@ impl DifferentialForm {
         result
     }
 
-    /// Evaluate on a single vector (1-form shortcut).
+    /// `ω(v) = Σ ω_i v_i` for a 1-form.
+    ///
+    /// # Panics
+    /// If `k != 1` or `v.len() < n`.
     pub fn apply_to_vector(&self, v: &DVector<f64>) -> f64 {
         assert_eq!(self.degree, 1);
-        let mut result = 0.0;
-        for i in 0..self.ambient_dimension {
-            result += self.components[i] * v[i];
-        }
-        result
+        (0..self.ambient_dimension)
+            .map(|i| self.components[i] * v[i])
+            .sum()
     }
 
-    /// Add two forms of the same degree.
+    /// Coefficient-wise sum; keeps `self.base_point`.
+    ///
+    /// # Panics
+    /// If degrees or ambient dimensions differ.
     pub fn add(&self, other: &DifferentialForm) -> DifferentialForm {
         assert_eq!(self.degree, other.degree);
         assert_eq!(self.ambient_dimension, other.ambient_dimension);
-        let components: Vec<f64> = self.components.iter()
+        let components: Vec<f64> = self
+            .components
+            .iter()
             .zip(other.components.iter())
             .map(|(a, b)| a + b)
             .collect();
-        DifferentialForm { degree: self.degree, ambient_dimension: self.ambient_dimension, components, base_point: self.base_point.clone() }
+        DifferentialForm {
+            degree: self.degree,
+            ambient_dimension: self.ambient_dimension,
+            components,
+            base_point: self.base_point.clone(),
+        }
     }
 
-    /// Scale a form.
+    /// Scalar multiple.
     pub fn scale(&self, scalar: f64) -> DifferentialForm {
         let components: Vec<f64> = self.components.iter().map(|c| c * scalar).collect();
-        DifferentialForm { degree: self.degree, ambient_dimension: self.ambient_dimension, components, base_point: self.base_point.clone() }
+        DifferentialForm {
+            degree: self.degree,
+            ambient_dimension: self.ambient_dimension,
+            components,
+            base_point: self.base_point.clone(),
+        }
     }
 }
 
-/// Wedge product of a k-form and an l-form, yielding a (k+l)-form.
+/// Wedge product `α ∧ β` of a k-form and an l-form: a (k+l)-form with
+/// `(dx_I ∧ dx_J) = sgn(σ) dx_{I∪J}` where `σ` sorts the concatenation
+/// `(I, J)`, and 0 when `I ∩ J ≠ ∅`. Satisfies graded anticommutativity
+/// `α ∧ β = (−1)^{kl} β ∧ α`. If `k + l > n` the result is the zero form
+/// of degree `k + l` (empty coefficient vector).
+///
+/// # Panics
+/// If the ambient dimensions differ.
 pub fn wedge(alpha: &DifferentialForm, beta: &DifferentialForm) -> DifferentialForm {
     let k = alpha.degree;
     let l = beta.degree;
@@ -125,21 +167,14 @@ pub fn wedge(alpha: &DifferentialForm, beta: &DifferentialForm) -> DifferentialF
 
     for (ki, k_combo) in k_indices.iter().enumerate() {
         for (li, l_combo) in l_indices.iter().enumerate() {
-            // Merge k_combo and l_combo
-            let merged: Vec<usize> = {
-                let mut m: Vec<usize> = k_combo.iter().chain(l_combo.iter()).cloned().collect();
-                m.sort();
-                m
-            };
-            if merged.len() != result_degree { continue; }
-            // Check for duplicates (wedge of forms with shared indices is zero)
+            let mut merged: Vec<usize> = k_combo.iter().chain(l_combo.iter()).cloned().collect();
+            merged.sort_unstable();
             let mut deduped = merged.clone();
             deduped.dedup();
-            if deduped.len() != result_degree { continue; }
-
-            // Find the sign of the shuffle permutation
+            if deduped.len() != result_degree {
+                continue;
+            }
             let sign = shuffle_sign(k_combo, l_combo, &merged);
-
             if let Some(ri) = r_indices.iter().position(|x| x == &merged) {
                 result[ri] += sign * alpha.components[ki] * beta.components[li];
             }
@@ -149,53 +184,54 @@ pub fn wedge(alpha: &DifferentialForm, beta: &DifferentialForm) -> DifferentialF
     DifferentialForm::from_components(result_degree, n, result)
 }
 
-/// Exterior derivative d: k-forms -> (k+1)-forms.
-/// Computed numerically from the form's dependence on position.
-/// For symbolic computation, we use known formulas for standard forms.
-pub fn exterior_derivative(
-    form: &DifferentialForm,
-    _h: f64,
-) -> DifferentialForm {
-    // For numerical computation, we'd need the form as a function of position.
-    // Here we provide the algebraic structure; specific cases handled in tests.
-    let new_degree = form.degree + 1;
-    if new_degree > form.ambient_dimension {
-        return DifferentialForm::zero(new_degree, form.ambient_dimension);
-    }
-    // Placeholder: returns zero form (caller should use specific derivative functions)
-    DifferentialForm::zero(new_degree, form.ambient_dimension)
+/// **Not an exterior derivative.** Always returns the zero (k+1)-form.
+///
+/// A [`DifferentialForm`] has constant coefficients, and `d` of a
+/// constant-coefficient form is indeed zero — but this function is often
+/// mistaken for a general `d`. To differentiate a form whose coefficients
+/// vary, use [`d_from_gradient`] (0-forms) or [`d_1form`] (1-forms) with
+/// the derivatives you compute.
+#[deprecated(
+    since = "0.1.1",
+    note = "always returns the zero form; use d_from_gradient or d_1form"
+)]
+pub fn exterior_derivative(form: &DifferentialForm, _h: f64) -> DifferentialForm {
+    DifferentialForm::zero(form.degree + 1, form.ambient_dimension)
 }
 
-/// Compute the exterior derivative of a 0-form (function) given its gradient.
+/// `df = Σ ∂f/∂x_i dx_i` for a 0-form `f`, from its gradient at a point.
 pub fn d_from_gradient(gradient: &DVector<f64>) -> DifferentialForm {
     let n = gradient.len();
     DifferentialForm::from_components(1, n, gradient.iter().cloned().collect())
 }
 
-/// Compute the exterior derivative of a 1-form given its components and the Jacobian.
-/// For a 1-form ω = Σ fᵢ dxᵢ, dω = Σⱼ ∂fᵢ/∂xⱼ dxⱼ ∧ dxᵢ
-/// = Σ_{i<j} (∂fⱼ/∂xᵢ - ∂fᵢ/∂xⱼ) dxᵢ ∧ dxⱼ
-pub fn d_1form(jacobian: &nalgebra::DMatrix<f64>) -> DifferentialForm {
+/// `dω` for a 1-form `ω = Σ f_i dx_i`, from the Jacobian `J[(i, j)] =
+/// ∂f_i/∂x_j` at a point:
+/// `dω = Σ_{i<j} (∂f_j/∂x_i − ∂f_i/∂x_j) dx_i ∧ dx_j`.
+///
+/// # Panics
+/// If `J` has fewer columns than rows.
+pub fn d_1form(jacobian: &DMatrix<f64>) -> DifferentialForm {
     let n = jacobian.nrows();
     let pairs = k_combinations(n, 2);
-    let mut components = Vec::new();
-    for pair in &pairs {
-        let i = pair[0];
-        let j = pair[1];
-        // dx_i ∧ dx_j coefficient: ∂f_j/∂x_i - ∂f_i/∂x_j
-        components.push(jacobian[(j, i)] - jacobian[(i, j)]);
-    }
+    let components = pairs
+        .iter()
+        .map(|pair| {
+            let (i, j) = (pair[0], pair[1]);
+            jacobian[(j, i)] - jacobian[(i, j)]
+        })
+        .collect();
     DifferentialForm::from_components(2, n, components)
 }
 
-/// Pullback of a k-form by a smooth map.
-/// Given a map F: R^m -> R^n with Jacobian J, and a k-form ω on R^n,
-/// the pullback F*ω is a k-form on R^m.
-pub fn pullback(
-    form: &DifferentialForm,
-    jacobian: &nalgebra::DMatrix<f64>,
-) -> DifferentialForm {
-    let m = jacobian.ncols(); // source dimension
+/// Pullback `F*ω` of a k-form on `Rⁿ` by a map `F: Rᵐ → Rⁿ` with Jacobian
+/// `J` (n×m): `(F*ω)_J = Σ_I ω_I det(J[I, J])` (k×k minors). A 0-form is
+/// returned unchanged with ambient dimension `m`. Cost O(C(m,k) C(n,k) k³).
+///
+/// # Panics
+/// If `J.nrows() < n` (a row index of `I` is out of range).
+pub fn pullback(form: &DifferentialForm, jacobian: &DMatrix<f64>) -> DifferentialForm {
+    let m = jacobian.ncols();
     let k = form.degree;
     let n = form.ambient_dimension;
 
@@ -212,10 +248,8 @@ pub fn pullback(
     for r_combo in &result_indices {
         let mut val = 0.0;
         for (fi, f_combo) in form_indices.iter().enumerate() {
-            // Minor determinant of Jacobian
             let minor = jacobian.select_rows(f_combo).select_columns(r_combo);
-            let det = minor.determinant();
-            val += form.components[fi] * det;
+            val += form.components[fi] * minor.determinant();
         }
         components.push(val);
     }
@@ -223,34 +257,39 @@ pub fn pullback(
     DifferentialForm::from_components(k, m, components)
 }
 
-/// The volume form on R^n (dx₁ ∧ dx₂ ∧ ... ∧ dxₙ).
+/// `dx₀ ∧ … ∧ dx_{n−1}` on `Rⁿ`.
 pub fn volume_form(n: usize) -> DifferentialForm {
-    let mut components = vec![0.0; binomial(n, n)];
-    components[0] = 1.0;
-    DifferentialForm::from_components(n, n, components)
+    DifferentialForm::from_components(n, n, vec![1.0])
 }
 
-/// The standard symplectic form on R^{2n}: ω = Σ dxᵢ ∧ dyᵢ.
+/// The standard symplectic form on `R²ⁿ` with **interleaved** coordinates
+/// `(x₁, y₁, x₂, y₂, …)` (0-based indices `2i, 2i+1`):
+/// `ω = Σᵢ dx_{2i} ∧ dx_{2i+1}`.
 pub fn symplectic_form(n: usize) -> DifferentialForm {
     let dim = 2 * n;
     let pairs = k_combinations(dim, 2);
-    let mut components = vec![0.0; pairs.len()];
-    for (idx, pair) in pairs.iter().enumerate() {
-        // dx_i ∧ dy_i: x indices are even (0,2,4,...), y indices are odd (1,3,5,...)
-        for i in 0..n {
-            if pair[0] == 2 * i && pair[1] == 2 * i + 1 {
-                components[idx] = 1.0;
+    let components = pairs
+        .iter()
+        .map(|pair| {
+            if pair[0] % 2 == 0 && pair[1] == pair[0] + 1 {
+                1.0
+            } else {
+                0.0
             }
-        }
-    }
+        })
+        .collect();
     DifferentialForm::from_components(2, dim, components)
 }
 
 // --- Helper functions ---
 
 fn binomial(n: usize, k: usize) -> usize {
-    if k > n { return 0; }
-    if k == 0 || k == n { return 1; }
+    if k > n {
+        return 0;
+    }
+    if k == 0 || k == n {
+        return 1;
+    }
     let k = k.min(n - k);
     let mut result = 1usize;
     for i in 0..k {
@@ -259,63 +298,50 @@ fn binomial(n: usize, k: usize) -> usize {
     result
 }
 
+/// All k-subsets of `0..n` as increasing vectors, lexicographic order.
 fn k_combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
-    if k == 0 { return vec![vec![]]; }
-    if k > n { return vec![]; }
+    if k == 0 {
+        return vec![vec![]];
+    }
+    if k > n {
+        return vec![];
+    }
     let mut result = Vec::new();
     let mut combo: Vec<usize> = (0..k).collect();
     loop {
         result.push(combo.clone());
-        // Next combination
-        let mut i = k - 1;
-        while i > 0 && combo[i] == n - k + i {
-            i -= 1;
-        }
-        if combo[i] == n - k + i + 1 { break; }
-        // Actually: simpler approach
-        let mut done = true;
+        let mut advanced = false;
         for j in (0..k).rev() {
             if combo[j] < n - k + j {
                 combo[j] += 1;
-                for l in j+1..k {
-                    combo[l] = combo[l-1] + 1;
+                for l in j + 1..k {
+                    combo[l] = combo[l - 1] + 1;
                 }
-                done = false;
+                advanced = true;
                 break;
             }
         }
-        if done { break; }
+        if !advanced {
+            break;
+        }
     }
     result
 }
 
 fn permutations(n: usize) -> Vec<Vec<usize>> {
-    if n == 0 { return vec![vec![]]; }
+    if n == 0 {
+        return vec![vec![]];
+    }
     let mut result = Vec::new();
     let mut perm: Vec<usize> = (0..n).collect();
     result.push(perm.clone());
-    loop {
-        // Next permutation (lexicographic)
-        let mut k = None;
-        for i in (0..n-1).rev() {
-            if perm[i] < perm[i+1] {
-                k = Some(i);
-                break;
-            }
-        }
-        let ki = match k {
-            Some(v) => v,
-            None => break,
-        };
-        let mut l = 0;
-        for j in (ki+1..n).rev() {
-            if perm[ki] < perm[j] {
-                l = j;
-                break;
-            }
-        }
+    while let Some(ki) = (0..n - 1).rev().find(|&i| perm[i] < perm[i + 1]) {
+        let l = (ki + 1..n)
+            .rev()
+            .find(|&j| perm[ki] < perm[j])
+            .unwrap_or(ki);
         perm.swap(ki, l);
-        perm[ki+1..].reverse();
+        perm[ki + 1..].reverse();
         result.push(perm.clone());
     }
     result
@@ -335,35 +361,41 @@ fn is_even_permutation(perm: &[usize]) -> bool {
             }
         }
     }
-    (n - num_cycles) % 2 == 0
+    (n - num_cycles) & 1 == 0
 }
 
 fn shuffle_sign(k_combo: &[usize], l_combo: &[usize], merged: &[usize]) -> f64 {
-    // Count transpositions to move k_combo elements to the front of merged
-    // The sign is (-1)^(number of transpositions)
+    // Selection sort counting transpositions: parity of the sorting
+    // permutation of the concatenation (k_combo, l_combo).
     let mut merged_copy: Vec<usize> = k_combo.iter().chain(l_combo.iter()).cloned().collect();
-    let target: Vec<usize> = merged.to_vec();
-    let mut sign = 1;
-    // Sort merged_copy to match target, counting swaps
+    let mut sign = 1.0;
     for i in 0..merged_copy.len() {
-        if merged_copy[i] != target[i] {
-            for j in (i+1)..merged_copy.len() {
-                if merged_copy[j] == target[i] {
-                    merged_copy.swap(i, j);
-                    sign *= -1;
-                    break;
-                }
+        if merged_copy[i] != merged[i] {
+            if let Some(j) = (i + 1..merged_copy.len()).find(|&j| merged_copy[j] == merged[i]) {
+                merged_copy.swap(i, j);
+                sign = -sign;
             }
         }
     }
-    sign as f64
+    sign
 }
 
-/// The Hodge star operator on R^n with the standard metric.
-/// Maps k-forms to (n-k)-forms.
+/// Hodge star on `Rⁿ` with the Euclidean metric and orientation
+/// `dx₀ ∧ … ∧ dx_{n−1}`: `⋆dx_I = sgn(I, Iᶜ) dx_{Iᶜ}`, where `Iᶜ` is the
+/// increasing complement and `sgn(I, Iᶜ)` the sign of the permutation
+/// `(I, Iᶜ)`. Defining property: `α ∧ ⋆α = |α|² vol`. Consequently
+/// `⋆⋆ = (−1)^{k(n−k)}`. In `R²`: `⋆dx = dy`, `⋆dy = −dx`.
+///
+/// Earlier releases multiplied by an extra `(−1)^{k(n−k)}`, giving the
+/// wrong sign whenever `k(n−k)` is odd (e.g. all 1-forms on `R²` and
+/// `R⁴`).
+///
+/// # Panics
+/// If `degree > ambient_dimension` (only [`wedge`] produces such forms).
 pub fn hodge_star(form: &DifferentialForm) -> DifferentialForm {
     let k = form.degree;
     let n = form.ambient_dimension;
+    assert!(k <= n, "hodge_star: degree {} exceeds dimension {}", k, n);
     let target_degree = n - k;
     let k_indices = k_combinations(n, k);
     let nk_indices = k_combinations(n, target_degree);
@@ -371,35 +403,22 @@ pub fn hodge_star(form: &DifferentialForm) -> DifferentialForm {
     let mut result = vec![0.0; nk_indices.len()];
 
     for (ki, k_combo) in k_indices.iter().enumerate() {
-        if form.components[ki].abs() < 1e-30 { continue; }
-        // Complement of k_combo
+        if form.components[ki] == 0.0 {
+            continue;
+        }
         let complement: Vec<usize> = (0..n).filter(|x| !k_combo.contains(x)).collect();
         if let Some(nki) = nk_indices.iter().position(|x| *x == complement) {
-            // Sign: (-1)^(k*(n-k)) times the sign of the permutation
-            // (k_combo, complement) -> (0, 1, ..., n-1)
             let full: Vec<usize> = k_combo.iter().chain(complement.iter()).cloned().collect();
-            let identity: Vec<usize> = (0..n).collect();
-            let sign = if is_even_permutation_from(&full, &identity) { 1.0 } else { -1.0 };
-            let k_nk_sign = if (k * (n - k)) % 2 == 0 { 1.0 } else { -1.0 };
-            result[nki] += k_nk_sign * sign * form.components[ki];
+            let sign = if is_even_permutation(&full) {
+                1.0
+            } else {
+                -1.0
+            };
+            result[nki] += sign * form.components[ki];
         }
     }
 
     DifferentialForm::from_components(target_degree, n, result)
-}
-
-fn is_even_permutation_from(from: &[usize], to: &[usize]) -> bool {
-    let n = from.len();
-    let mut pos = vec![0usize; n];
-    for i in 0..n {
-        pos[from[i]] = i;
-    }
-    // Create the permutation that maps from -> to
-    let mut perm: Vec<usize> = Vec::with_capacity(n);
-    for i in 0..n {
-        perm.push(pos[to[i]]);
-    }
-    is_even_permutation(&perm)
 }
 
 #[cfg(test)]

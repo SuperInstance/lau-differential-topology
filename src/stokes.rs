@@ -1,38 +1,50 @@
-//! Stokes' theorem: integration of differential forms over manifolds.
+//! Numerical integration of forms over parametrised cells, plus
+//! midpoint-rule helpers for line and surface integrals.
 //!
-//! Stokes' theorem: ∫_∂M ω = ∫_M dω
+//! Stokes' theorem `∫_∂M ω = ∫_M dω` is the mathematics these tools let a
+//! caller check numerically; nothing here proves it.
 
-use nalgebra::DVector;
-use crate::differential_form::{DifferentialForm, wedge, d_from_gradient, d_1form, volume_form};
+use crate::differential_form::DifferentialForm;
+use nalgebra::{DMatrix, DVector};
 
-/// A parametrized k-dimensional submanifold (for integration purposes).
-/// Defined by a map from [0,1]^k to R^n.
+/// A parametrised k-cell `φ: [0,1]ᵏ → Rⁿ` with its Jacobian (n×k).
+/// Function pointers, not closures: captured state is not supported.
 pub struct ParametrizedManifold {
+    /// `k`.
     pub source_dimension: usize,
+    /// `n`.
     pub target_dimension: usize,
-    /// Parametrization: maps a point in [0,1]^k to R^n.
+    /// `φ`.
     pub parametrization: fn(&DVector<f64>) -> DVector<f64>,
-    /// Jacobian of the parametrization.
-    pub jacobian: fn(&DVector<f64>) -> nalgebra::DMatrix<f64>,
+    /// `Dφ`, an `n × k` matrix.
+    pub jacobian: fn(&DVector<f64>) -> DMatrix<f64>,
 }
 
-/// Integrate a k-form over a parametrized k-dimensional manifold using numerical quadrature.
-/// Uses midpoint rule on a grid.
+/// `∫_φ ω = ∫_{[0,1]ᵏ} (φ*ω)` by the midpoint rule on `resolution^k`
+/// cells, with the orientation of `[0,1]ᵏ` given by `du₁ ∧ … ∧ du_k`.
+/// Error O(resolution⁻²) for smooth integrands.
+///
+/// A form whose degree is not `k` integrates to `0.0` (silently).
+/// `resolution = 0` returns `0.0`.
+///
+/// # Panics
+/// If the Jacobian has fewer than `n` rows (see
+/// [`crate::differential_form::pullback`]).
 pub fn integrate_form(
     form: &dyn Fn(&DVector<f64>) -> DifferentialForm,
     manifold: &ParametrizedManifold,
     resolution: usize,
 ) -> f64 {
     let k = manifold.source_dimension;
-    let n = manifold.target_dimension;
-
+    if resolution == 0 {
+        return 0.0;
+    }
     let mut total = 0.0;
     let num_cells = resolution.pow(k as u32);
     let h = 1.0 / resolution as f64;
     let cell_volume = h.powi(k as i32);
 
     for cell_idx in 0..num_cells {
-        // Compute midpoint of cell
         let mut params = DVector::zeros(k);
         let mut remaining = cell_idx;
         for dim in 0..k {
@@ -41,29 +53,23 @@ pub fn integrate_form(
             params[dim] = (idx_in_dim as f64 + 0.5) * h;
         }
 
-        // Map to R^n
         let point = (manifold.parametrization)(&params);
         let jac = (manifold.jacobian)(&params);
-
-        // Pull back the form
         let omega = form(&point);
         let pulled = crate::differential_form::pullback(&omega, &jac);
 
-        // For a top-degree form on the parameter domain, the integral is the single component
-        if pulled.degree == k && pulled.components.len() == 1 {
-            total += pulled.components[0] * cell_volume;
-        } else if pulled.degree == k {
-            // Sum all components (they should represent the same top form)
-            for c in &pulled.components {
-                total += c * cell_volume;
-            }
+        // A top-degree form on [0,1]^k has exactly one coefficient.
+        if pulled.degree == k {
+            total += pulled.components.iter().sum::<f64>() * cell_volume;
         }
     }
 
     total
 }
 
-/// Compute the integral of a function over [a,b] (1D).
+/// Midpoint rule `∫_a^b f` with `n` panels; error O(n⁻²) for smooth `f`,
+/// exponentially small for smooth periodic `f` over a full period.
+/// `n = 0` yields NaN (`0 · ∞`).
 pub fn integrate_1d(f: &dyn Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
     let h = (b - a) / n as f64;
     let mut sum = 0.0;
@@ -74,8 +80,16 @@ pub fn integrate_1d(f: &dyn Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
     sum * h
 }
 
-/// Compute the integral of a function over a rectangle [a1,b1] × [a2,b2] (2D).
-pub fn integrate_2d(f: &dyn Fn(f64, f64) -> f64, a1: f64, b1: f64, a2: f64, b2: f64, n: usize) -> f64 {
+/// Midpoint rule over `[a1,b1] × [a2,b2]` with `n × n` panels.
+/// `n = 0` yields NaN.
+pub fn integrate_2d(
+    f: &dyn Fn(f64, f64) -> f64,
+    a1: f64,
+    b1: f64,
+    a2: f64,
+    b2: f64,
+    n: usize,
+) -> f64 {
     let h1 = (b1 - a1) / n as f64;
     let h2 = (b2 - a2) / n as f64;
     let mut sum = 0.0;
@@ -89,11 +103,13 @@ pub fn integrate_2d(f: &dyn Fn(f64, f64) -> f64, a1: f64, b1: f64, a2: f64, b2: 
     sum * h1 * h2
 }
 
-/// Verify Stokes' theorem for a specific 1-form and its boundary integral.
-/// Stokes: ∫_∂M ω = ∫_M dω
+/// **Compares two numbers:** `|boundary_integral − interior_integral| <
+/// tolerance`. The `omega` and `domega` arguments are **not used**; the
+/// caller computes both integrals (e.g. with [`line_integral`] and
+/// [`integrate_2d`]). Kept for API stability.
 pub fn verify_stokes_1form(
-    omega: &dyn Fn(&DVector<f64>) -> DifferentialForm,
-    domega: &dyn Fn(&DVector<f64>) -> DifferentialForm,
+    _omega: &dyn Fn(&DVector<f64>) -> DifferentialForm,
+    _domega: &dyn Fn(&DVector<f64>) -> DifferentialForm,
     boundary_integral: f64,
     interior_integral: f64,
     tolerance: f64,
@@ -101,51 +117,73 @@ pub fn verify_stokes_1form(
     (boundary_integral - interior_integral).abs() < tolerance
 }
 
-/// Compute the surface integral of a 2-form over a 2D parametrized surface.
+/// `∫∫ g(u, v) du dv` over a rectangle — identical to [`integrate_2d`];
+/// `form_2d` is the coefficient of `du ∧ dv` already pulled back.
 pub fn surface_integral_2form(
     form_2d: &dyn Fn(f64, f64) -> f64,
-    a1: f64, b1: f64,
-    a2: f64, b2: f64,
+    a1: f64,
+    b1: f64,
+    a2: f64,
+    b2: f64,
     n: usize,
 ) -> f64 {
     integrate_2d(form_2d, a1, b1, a2, b2, n)
 }
 
-/// Compute the line integral of a 1-form along a parametrized curve.
-/// γ: [a,b] -> R^n, ω = Σ fᵢ dxᵢ
-/// ∫ γ*ω = ∫_a^b Σ fᵢ(γ(t)) γᵢ'(t) dt
+/// `∫_γ ω = ∫_a^b Σ f_i(γ(t)) γ_i'(t) dt` by the midpoint rule with `n`
+/// panels; `form_components(p)` returns `(f_1, …, f_n)` at `p`.
+///
+/// # Panics
+/// If `form_components` and `curve_derivative` return different lengths.
 pub fn line_integral(
     form_components: &dyn Fn(&DVector<f64>) -> DVector<f64>,
     curve: &dyn Fn(f64) -> DVector<f64>,
     curve_derivative: &dyn Fn(f64) -> DVector<f64>,
-    a: f64, b: f64, n: usize,
-) -> f64 {
-    integrate_1d(&|t| {
-        let point = curve(t);
-        let velocity = curve_derivative(t);
-        let f = form_components(&point);
-        f.dot(&velocity)
-    }, a, b, n)
-}
-
-/// Compute the area of a parametrized surface.
-pub fn surface_area(
-    surface: &dyn Fn(f64, f64) -> DVector<f64>,
-    dds_u: &dyn Fn(f64, f64) -> DVector<f64>,
-    dds_v: &dyn Fn(f64, f64) -> DVector<f64>,
-    a1: f64, b1: f64,
-    a2: f64, b2: f64,
+    a: f64,
+    b: f64,
     n: usize,
 ) -> f64 {
-    integrate_2d(&|u, v| {
-        let du = dds_u(u, v);
-        let dv = dds_v(u, v);
-        // |du × dv| = sqrt(|du|²|dv|² - (du·dv)²)
-        let du2 = du.dot(&du);
-        let dv2 = dv.dot(&dv);
-        let dudv = du.dot(&dv);
-        (du2 * dv2 - dudv * dudv).sqrt()
-    }, a1, b1, a2, b2, n)
+    integrate_1d(
+        &|t| {
+            let point = curve(t);
+            let velocity = curve_derivative(t);
+            form_components(&point).dot(&velocity)
+        },
+        a,
+        b,
+        n,
+    )
+}
+
+/// Area `∫∫ |φ_u × φ_v| du dv = ∫∫ √(|φ_u|²|φ_v|² − (φ_u·φ_v)²)` by the
+/// midpoint rule. Only the partials `dds_u`, `dds_v` are used; the
+/// `_surface` map itself is not evaluated.
+#[allow(clippy::too_many_arguments)]
+pub fn surface_area(
+    _surface: &dyn Fn(f64, f64) -> DVector<f64>,
+    dds_u: &dyn Fn(f64, f64) -> DVector<f64>,
+    dds_v: &dyn Fn(f64, f64) -> DVector<f64>,
+    a1: f64,
+    b1: f64,
+    a2: f64,
+    b2: f64,
+    n: usize,
+) -> f64 {
+    integrate_2d(
+        &|u, v| {
+            let du = dds_u(u, v);
+            let dv = dds_v(u, v);
+            let du2 = du.dot(&du);
+            let dv2 = dv.dot(&dv);
+            let dudv = du.dot(&dv);
+            (du2 * dv2 - dudv * dudv).max(0.0).sqrt()
+        },
+        a1,
+        b1,
+        a2,
+        b2,
+        n,
+    )
 }
 
 #[cfg(test)]
@@ -181,13 +219,22 @@ mod tests {
         // ∫_S¹ x dy - y dx = 2π (area of unit disk)
         let curve = |t: f64| DVector::from_vec(vec![t.cos(), t.sin()]);
         let curve_d = |t: f64| DVector::from_vec(vec![-t.sin(), t.cos()]);
-        let form = |_: &DVector<f64>| DVector::from_vec(vec![-1.0, 1.0]); // wrong
-
         // ω = x dy - y dx, so f = (-y, x)
         let form_correct = |p: &DVector<f64>| DVector::from_vec(vec![-p[1], p[0]]);
-        let result = line_integral(&form_correct, &curve, &curve_d, 0.0, 2.0 * std::f64::consts::PI, 1000);
-        assert!((result - 2.0 * std::f64::consts::PI).abs() < 0.01,
-            "Expected 2π ≈ {}, got {}", 2.0 * std::f64::consts::PI, result);
+        let result = line_integral(
+            &form_correct,
+            &curve,
+            &curve_d,
+            0.0,
+            2.0 * std::f64::consts::PI,
+            1000,
+        );
+        assert!(
+            (result - 2.0 * std::f64::consts::PI).abs() < 0.01,
+            "Expected 2π ≈ {}, got {}",
+            2.0 * std::f64::consts::PI,
+            result
+        );
     }
 
     #[test]
@@ -213,7 +260,11 @@ mod tests {
             &|u, v| DVector::from_vec(vec![u, v, 0.0]),
             &|_, _| DVector::from_vec(vec![1.0, 0.0, 0.0]),
             &|_, _| DVector::from_vec(vec![0.0, 1.0, 0.0]),
-            0.0, 1.0, 0.0, 1.0, 50,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            50,
         );
         assert!((area - 1.0).abs() < 1e-3);
     }
@@ -224,14 +275,17 @@ mod tests {
         // Take P = -y, Q = x: ∂Q/∂x - ∂P/∂y = 2
         // ∫_D 2 dA = 2π (unit disk)
         // ∫_∂D (-y dx + x dy) = 2π
-        let interior = integrate_2d(&|_, _| 2.0, -1.0, 1.0, -1.0, 1.0, 100);
-        // Interior integral over the unit disk (approximated by square)
-        // Actually ∫_D 2 dA = 2 * area = 2π
-        // The square approximation will overcount; let's use the boundary integral directly
         let curve = |t: f64| DVector::from_vec(vec![t.cos(), t.sin()]);
         let curve_d = |t: f64| DVector::from_vec(vec![-t.sin(), t.cos()]);
         let form = |p: &DVector<f64>| DVector::from_vec(vec![-p[1], p[0]]);
-        let boundary = line_integral(&form, &curve, &curve_d, 0.0, 2.0 * std::f64::consts::PI, 1000);
+        let boundary = line_integral(
+            &form,
+            &curve,
+            &curve_d,
+            0.0,
+            2.0 * std::f64::consts::PI,
+            1000,
+        );
         assert!((boundary - 2.0 * std::f64::consts::PI).abs() < 0.01);
     }
 

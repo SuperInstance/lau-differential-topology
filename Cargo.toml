@@ -1,15 +1,15 @@
 [package]
 name = "lau-differential-topology"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/SuperInstance/lau-differential-topology"
-description = "Differential topology: smooth manifolds, tangent bundles, differential forms, Stokes' theorem, transversality, degree theory, and Euler characteristic"
+description = "Numerical differential topology on R^n: atlases, constant-coefficient forms (wedge, pullback, Hodge star), vector-field flows, degree, winding numbers, Euler characteristic"
 
 homepage = "https://github.com/SuperInstance/lau-differential-topology"
 documentation = "https://docs.rs/lau-differential-topology"
 readme = "README.md"
-keywords = ["lau", "differential", "topology", "mathematics", "rust"]
+keywords = ["differential-forms", "topology", "manifold", "hodge-star", "winding-number"]
 categories = ["mathematics", "science"]
 [dependencies]
 nalgebra = { version = "0.33", features = ["serde-serialize"] }

@@ -1,58 +1,86 @@
-//! Smooth manifolds: charts, atlases, transition maps.
+//! Smooth manifolds as atlases: charts plus transition-map Jacobians.
+//!
+//! A chart here is only a label and a dimension; a transition is stored as
+//! the Jacobian of `φ_j ∘ φ_i⁻¹` as a closure of the chart-`i` coordinates.
+//! The point maps themselves are not stored.
 
-use nalgebra::{DVector, DMatrix, Dynamic, VecStorage};
-use serde::{Serialize, Deserialize};
+use nalgebra::{DMatrix, DVector};
+use serde::{Deserialize, Serialize};
 
-/// A coordinate chart mapping an open subset of R^n to/from the manifold.
+/// A coordinate chart: a label and the dimension of its codomain `Rⁿ`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chart {
-    /// Dimension of the ambient Euclidean space (chart domain).
+    /// Dimension of the chart codomain `Rⁿ`.
     pub dimension: usize,
     /// Human-readable label.
     pub name: String,
 }
 
 impl Chart {
+    /// A chart of the given dimension and label.
     pub fn new(dimension: usize, name: &str) -> Self {
-        Self { dimension, name: name.to_string() }
+        Self {
+            dimension,
+            name: name.to_string(),
+        }
     }
 }
 
-/// A smooth transition map φ_ij = φ_j ∘ φ_i^{-1} between two charts.
+/// Boxed Jacobian closure `x ↦ J(x)` used by [`TransitionMap`].
+pub type JacobianFn = Box<dyn Fn(&DVector<f64>) -> DMatrix<f64>>;
+
+/// The Jacobian of a transition map `φ_j ∘ φ_i⁻¹` (chart `from_chart = i`
+/// to chart `to_chart = j`), as a function of chart-`i` coordinates.
+///
+/// Not `Clone`: the boxed closure cannot be cloned. (Earlier releases had a
+/// `Clone` impl that always panicked; it was removed.)
 pub struct TransitionMap {
+    /// Source chart index `i`.
     pub from_chart: usize,
+    /// Target chart index `j`.
     pub to_chart: usize,
-    /// The Jacobian matrix of the transition at a point.
-    pub jacobian_fn: Box<dyn Fn(&DVector<f64>) -> DMatrix<f64>>,
+    /// `x ↦ D(φ_j ∘ φ_i⁻¹)(x)` for `x` in chart-`i` coordinates.
+    pub jacobian_fn: JacobianFn,
 }
 
-impl Clone for TransitionMap {
-    fn clone(&self) -> Self {
-        // Transition maps can't easily be cloned; provide a placeholder
-        panic!("TransitionMap cannot be cloned; use references instead");
-    }
-}
-
-/// A smooth atlas: a collection of compatible charts with transition maps.
+/// A collection of charts and transition Jacobians.
+///
+/// Compatibility (smoothness and invertibility of transitions) is **not**
+/// checked; the atlas stores what the caller supplies.
 pub struct Atlas {
+    /// Charts, indexed by insertion order.
     pub charts: Vec<Chart>,
+    /// Registered transitions, searched in insertion order.
     pub transitions: Vec<TransitionMap>,
+    /// Manifold dimension; every chart added by [`Atlas::add_chart`] gets it.
     pub dimension: usize,
 }
 
 impl Atlas {
+    /// An empty atlas for an `n`-manifold.
     pub fn new(dimension: usize) -> Self {
-        Self { charts: Vec::new(), transitions: Vec::new(), dimension }
+        Self {
+            charts: Vec::new(),
+            transitions: Vec::new(),
+            dimension,
+        }
     }
 
+    /// Append a chart of the atlas dimension; returns its index.
     pub fn add_chart(&mut self, name: &str) -> usize {
         let idx = self.charts.len();
         self.charts.push(Chart::new(self.dimension, name));
         idx
     }
 
-    /// Add a transition map between chart `i` and chart `j`.
-    pub fn add_transition(&mut self, i: usize, j: usize, jacobian: impl Fn(&DVector<f64>) -> DMatrix<f64> + 'static) {
+    /// Register the Jacobian of the transition from chart `i` to chart `j`.
+    /// Indices are not validated against `charts`.
+    pub fn add_transition(
+        &mut self,
+        i: usize,
+        j: usize,
+        jacobian: impl Fn(&DVector<f64>) -> DMatrix<f64> + 'static,
+    ) {
         self.transitions.push(TransitionMap {
             from_chart: i,
             to_chart: j,
@@ -60,181 +88,125 @@ impl Atlas {
         });
     }
 
-    /// Get the Jacobian of the transition map from chart `i` to chart `j` at point `p`.
-    pub fn transition_jacobian(&self, i: usize, j: usize, p: &DVector<f64>) -> Option<DMatrix<f64>> {
-        for t in &self.transitions {
-            if t.from_chart == i && t.to_chart == j {
-                return Some((t.jacobian_fn)(p));
-            }
+    /// Jacobian of the transition from chart `i` to chart `j` at `p`.
+    ///
+    /// If an `i → j` transition is registered, returns its Jacobian at `p`
+    /// (chart-`i` coordinates). Otherwise, if a `j → i` transition is
+    /// registered, returns the inverse of **its** Jacobian at `p` — which is
+    /// the `i → j` Jacobian at the point whose chart-`j` coordinates are
+    /// `p`, i.e. `p` is then read in chart `j`. Returns `None` if neither is
+    /// registered or the reverse Jacobian is singular. Never panics, unless
+    /// the stored closure does.
+    pub fn transition_jacobian(
+        &self,
+        i: usize,
+        j: usize,
+        p: &DVector<f64>,
+    ) -> Option<DMatrix<f64>> {
+        if let Some(t) = self
+            .transitions
+            .iter()
+            .find(|t| t.from_chart == i && t.to_chart == j)
+        {
+            return Some((t.jacobian_fn)(p));
         }
-        // Check inverse
-        for t in &self.transitions {
-            if t.from_chart == j && t.to_chart == i {
-                let jac = (t.jacobian_fn)(p);
-                if let Some(inv) = jac.try_inverse() {
-                    return Some(inv);
-                }
-            }
-        }
-        None
+        self.transitions
+            .iter()
+            .filter(|t| t.from_chart == j && t.to_chart == i)
+            .find_map(|t| (t.jacobian_fn)(p).try_inverse())
     }
 }
 
-/// A smooth manifold equipped with an atlas.
+/// A named manifold given by an [`Atlas`].
 pub struct SmoothManifold {
+    /// The atlas.
     pub atlas: Atlas,
+    /// Label, e.g. `"S^2"`.
     pub name: String,
 }
 
 impl SmoothManifold {
+    /// A manifold with an empty atlas of the given dimension.
     pub fn new(name: &str, dimension: usize) -> Self {
-        Self { atlas: Atlas::new(dimension), name: name.to_string() }
+        Self {
+            atlas: Atlas::new(dimension),
+            name: name.to_string(),
+        }
     }
 
+    /// The atlas dimension.
     pub fn dimension(&self) -> usize {
         self.atlas.dimension
     }
 }
 
-// Helper: check determinant is nonzero (used in transition_jacobian)
-trait DeterminantCheck {
-    fn determinant_is_nonzero(&self) -> bool;
-}
-
-impl DeterminantCheck for DMatrix<f64> {
-    fn determinant_is_nonzero(&self) -> bool {
-        if self.nrows() != self.ncols() { return false; }
-        self.clone().try_inverse().is_some()
+/// Jacobian of the inversion `x ↦ x / |x|²` on `Rⁿ \ {0}`:
+/// `J_ab = (|x|² δ_ab − 2 x_a x_b) / |x|⁴`. This is the transition between
+/// the north and south stereographic charts of `Sⁿ` (in both directions,
+/// since inversion is an involution). Returns the zero matrix at `|x|⁴ <
+/// 1e-30`, where the transition is undefined (the origin is not in the
+/// chart overlap).
+pub fn stereographic_transition_jacobian(p: &DVector<f64>) -> DMatrix<f64> {
+    let n = p.len();
+    let r2 = p.dot(p);
+    let r4 = r2 * r2;
+    if r4 < 1e-30 {
+        return DMatrix::zeros(n, n);
     }
+    DMatrix::from_fn(n, n, |a, b| {
+        let delta = if a == b { r2 } else { 0.0 };
+        (delta - 2.0 * p[a] * p[b]) / r4
+    })
 }
 
-/// Create the circle S^1 as a smooth 1-manifold with two-chart atlas.
+/// `S¹` with two angle charts; the transition is `θ ↦ θ` or `θ ↦ θ − 2π`
+/// on the two overlap components, so its Jacobian is `[1]`.
 pub fn circle_manifold() -> SmoothManifold {
     let mut m = SmoothManifold::new("S^1", 1);
     let c0 = m.atlas.add_chart("theta_0");
     let c1 = m.atlas.add_chart("theta_1");
-    // Transition is identity on the overlap
-    m.atlas.add_transition(c0, c1, |_: &DVector<f64>| DMatrix::identity(1, 1));
-    m.atlas.add_transition(c1, c0, |_: &DVector<f64>| DMatrix::identity(1, 1));
+    m.atlas
+        .add_transition(c0, c1, |_: &DVector<f64>| DMatrix::identity(1, 1));
+    m.atlas
+        .add_transition(c1, c0, |_: &DVector<f64>| DMatrix::identity(1, 1));
     m
 }
 
-/// Create the 2-sphere S^2 as a smooth 2-manifold with stereographic charts.
+/// `S²` with north and south stereographic charts; both transitions use
+/// [`stereographic_transition_jacobian`].
 pub fn sphere_manifold_2d() -> SmoothManifold {
-    let mut m = SmoothManifold::new("S^2", 2);
-    let north = m.atlas.add_chart("stereographic_north");
-    let south = m.atlas.add_chart("stereographic_south");
-    // Stereographic transition Jacobian: for (x,y) -> (x/(r²), y/(r²)) where r²=x²+y²
-    // Jacobian of the transition
-    m.atlas.add_transition(north, south, |p: &DVector<f64>| {
-        let x = p[0]; let y = p[1];
-        let r2 = x*x + y*y;
-        let r4 = r2 * r2;
-        if r4 < 1e-30 { return DMatrix::zeros(2,2); }
-        // d/dx (x/r²) = (r² - 2x²)/r⁴, d/dy (x/r²) = -2xy/r⁴
-        // d/dx (y/r²) = -2xy/r⁴, d/dy (y/r²) = (r² - 2y²)/r⁴
-        DMatrix::from_row_slice(2, 2, &[
-            (r2 - 2.0*x*x)/r4, -2.0*x*y/r4,
-            -2.0*x*y/r4, (r2 - 2.0*y*y)/r4,
-        ])
-    });
-    m.atlas.add_transition(south, north, |p: &DVector<f64>| {
-        let x = p[0]; let y = p[1];
-        let r2 = x*x + y*y;
-        let r4 = r2 * r2;
-        if r4 < 1e-30 { return DMatrix::zeros(2,2); }
-        DMatrix::from_row_slice(2, 2, &[
-            (r2 - 2.0*x*x)/r4, -2.0*x*y/r4,
-            -2.0*x*y/r4, (r2 - 2.0*y*y)/r4,
-        ])
-    });
-    m
+    n_sphere_manifold(2)
 }
 
-/// Create the 2-torus T^2 as a smooth 2-manifold.
+/// The flat torus `T²` with two angle charts; transition Jacobian `I₂`.
 pub fn torus_manifold() -> SmoothManifold {
     let mut m = SmoothManifold::new("T^2", 2);
     let c0 = m.atlas.add_chart("angle_0");
     let c1 = m.atlas.add_chart("angle_1");
-    // Transition: identity (flat torus)
-    m.atlas.add_transition(c0, c1, |_: &DVector<f64>| DMatrix::identity(2, 2));
-    m.atlas.add_transition(c1, c0, |_: &DVector<f64>| DMatrix::identity(2, 2));
+    m.atlas
+        .add_transition(c0, c1, |_: &DVector<f64>| DMatrix::identity(2, 2));
+    m.atlas
+        .add_transition(c1, c0, |_: &DVector<f64>| DMatrix::identity(2, 2));
     m
 }
 
-/// Create the n-sphere S^n as a smooth manifold (using two stereographic charts).
+/// `Sⁿ` with north and south stereographic charts (indices 0 and 1) and
+/// the exact inversion Jacobian [`stereographic_transition_jacobian`] in
+/// both directions, for every `n ≥ 1`. (Earlier releases used `[1]` for
+/// `n = 1` — the true value is `−1/x²` — and the identity for `n ≥ 4`.)
+/// `n = 0` yields 0×0 Jacobians.
 pub fn n_sphere_manifold(n: usize) -> SmoothManifold {
     let mut m = SmoothManifold::new(&format!("S^{}", n), n);
     let c0 = m.atlas.add_chart("stereographic_north");
     let c1 = m.atlas.add_chart("stereographic_south");
-    // Use a generic stereographic Jacobian function
-    // We store the dimension in the closure but need fn pointer
-    // So we create the closures inline
-    match n {
-        1 => {
-            m.atlas.add_transition(c0, c1, |p: &DVector<f64>| {
-                DMatrix::from_row_slice(1, 1, &[1.0])
-            });
-            m.atlas.add_transition(c1, c0, |p: &DVector<f64>| {
-                DMatrix::from_row_slice(1, 1, &[1.0])
-            });
-        }
-        2 => {
-            m.atlas.add_transition(c0, c1, |p: &DVector<f64>| {
-                let x = p[0]; let y = p[1];
-                let r2 = x*x + y*y;
-                let r4 = r2 * r2;
-                if r4 < 1e-30 { return DMatrix::zeros(2,2); }
-                DMatrix::from_row_slice(2, 2, &[
-                    (r2 - 2.0*x*x)/r4, -2.0*x*y/r4,
-                    -2.0*x*y/r4, (r2 - 2.0*y*y)/r4,
-                ])
-            });
-            m.atlas.add_transition(c1, c0, |p: &DVector<f64>| {
-                let x = p[0]; let y = p[1];
-                let r2 = x*x + y*y;
-                let r4 = r2 * r2;
-                if r4 < 1e-30 { return DMatrix::zeros(2,2); }
-                DMatrix::from_row_slice(2, 2, &[
-                    (r2 - 2.0*x*x)/r4, -2.0*x*y/r4,
-                    -2.0*x*y/r4, (r2 - 2.0*y*y)/r4,
-                ])
-            });
-        }
-        3 => {
-            m.atlas.add_transition(c0, c1, |p: &DVector<f64>| {
-                let r2 = p.dot(p);
-                let r4 = r2 * r2;
-                if r4 < 1e-30 { return DMatrix::zeros(3,3); }
-                DMatrix::from_row_slice(3, 3, &[
-                    (r2-2.0*p[0]*p[0])/r4, -2.0*p[0]*p[1]/r4, -2.0*p[0]*p[2]/r4,
-                    -2.0*p[1]*p[0]/r4, (r2-2.0*p[1]*p[1])/r4, -2.0*p[1]*p[2]/r4,
-                    -2.0*p[2]*p[0]/r4, -2.0*p[2]*p[1]/r4, (r2-2.0*p[2]*p[2])/r4,
-                ])
-            });
-            m.atlas.add_transition(c1, c0, |p: &DVector<f64>| {
-                let r2 = p.dot(p);
-                let r4 = r2 * r2;
-                if r4 < 1e-30 { return DMatrix::zeros(3,3); }
-                DMatrix::from_row_slice(3, 3, &[
-                    (r2-2.0*p[0]*p[0])/r4, -2.0*p[0]*p[1]/r4, -2.0*p[0]*p[2]/r4,
-                    -2.0*p[1]*p[0]/r4, (r2-2.0*p[1]*p[1])/r4, -2.0*p[1]*p[2]/r4,
-                    -2.0*p[2]*p[0]/r4, -2.0*p[2]*p[1]/r4, (r2-2.0*p[2]*p[2])/r4,
-                ])
-            });
-        }
-        _ => {
-            // For other dimensions, use identity transition (simplified)
-            let dim = n;
-            m.atlas.add_transition(c0, c1, move |_: &DVector<f64>| DMatrix::identity(dim, dim));
-            let dim = n;
-            m.atlas.add_transition(c1, c0, move |_: &DVector<f64>| DMatrix::identity(dim, dim));
-        }
-    }
+    m.atlas
+        .add_transition(c0, c1, stereographic_transition_jacobian);
+    m.atlas
+        .add_transition(c1, c0, stereographic_transition_jacobian);
     m
 }
 
-/// Create R^n as a trivial smooth manifold (single chart).
+/// `Rⁿ` with a single identity chart and no transitions.
 pub fn euclidean_manifold(n: usize) -> SmoothManifold {
     let mut m = SmoothManifold::new(&format!("R^{}", n), n);
     m.atlas.add_chart("identity");
@@ -272,8 +244,8 @@ mod tests {
         let p = DVector::from_vec(vec![1.0, 0.0]);
         let jac = m.atlas.transition_jacobian(0, 1, &p).unwrap();
         // At (1,0): r²=1, transition Jacobian diag((1-2)/1, 1/1) = diag(-1, 1)
-        assert!((jac[(0,0)] + 1.0).abs() < 1e-10);
-        assert!((jac[(1,1)] - 1.0).abs() < 1e-10);
+        assert!((jac[(0, 0)] + 1.0).abs() < 1e-10);
+        assert!((jac[(1, 1)] - 1.0).abs() < 1e-10);
     }
 
     #[test]

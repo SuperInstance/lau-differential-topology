@@ -1,38 +1,67 @@
-//! Vector fields and flows: integral curves, equilibrium points.
+//! Vector fields on `Rⁿ` (or a chart): evaluation, a grid scan for zeros,
+//! linear classification of equilibria, RK4 integral curves, and
+//! finite-difference divergence and curl.
 
-use nalgebra::DVector;
-use crate::tangent::{TangentVector, TangentSpace};
+use crate::tangent::TangentVector;
+use nalgebra::{DMatrix, DVector};
 
-/// A smooth vector field on a manifold of dimension n.
-/// Represented as a function from R^n to R^n.
+/// Boxed field closure `x ↦ V(x)` used by [`VectorField`].
+pub type FieldFn = Box<dyn Fn(&DVector<f64>) -> DVector<f64>>;
+
+/// A vector field `V: Rⁿ → Rⁿ` given as a closure.
 pub struct VectorField {
+    /// `n`. The closure is expected to return vectors of this length; this
+    /// is not checked.
     pub dimension: usize,
-    /// The vector field as a function V: R^n -> R^n.
-    pub f: Box<dyn Fn(&DVector<f64>) -> DVector<f64>>,
-    /// Name of the vector field.
+    /// The field.
+    pub f: FieldFn,
+    /// Label.
     pub name: String,
 }
 
 impl VectorField {
-    pub fn new(name: &str, dimension: usize, f: impl Fn(&DVector<f64>) -> DVector<f64> + 'static) -> Self {
-        Self { dimension, f: Box::new(f), name: name.to_string() }
+    /// Wrap a closure as an `n`-dimensional field.
+    pub fn new(
+        name: &str,
+        dimension: usize,
+        f: impl Fn(&DVector<f64>) -> DVector<f64> + 'static,
+    ) -> Self {
+        Self {
+            dimension,
+            f: Box::new(f),
+            name: name.to_string(),
+        }
     }
 
-    /// Evaluate the vector field at a point.
+    /// `V(p)` as a tangent vector at `p`.
+    ///
+    /// # Panics
+    /// If the closure returns a vector of length `≠ p.len()`.
     pub fn evaluate(&self, p: &DVector<f64>) -> TangentVector {
         TangentVector::new(p.clone(), (self.f)(p))
     }
 
-    /// Find equilibrium points (zeros of the vector field) by checking a grid.
-    /// Returns approximate equilibrium points.
-    pub fn find_equilibria_grid(&self, bounds: &[(f64, f64)], resolution: usize) -> Vec<DVector<f64>> {
+    /// Heuristic zero scan, not a root finder.
+    ///
+    /// Evaluates `V` at the `resolution^n` cell midpoints of the box
+    /// `bounds` (plus the origin, if it lies inside the closed box) and
+    /// keeps points with `|V| < 0.1`, dropping any within distance `0.2` of
+    /// one already kept. Points are not refined. It misses zeros where `|V|`
+    /// exceeds 0.1 at every nearby midpoint and reports near-zeros that are
+    /// not zeros. Cost: `resolution^n` evaluations and memory.
+    ///
+    /// # Panics
+    /// If `bounds.len() != self.dimension`.
+    pub fn find_equilibria_grid(
+        &self,
+        bounds: &[(f64, f64)],
+        resolution: usize,
+    ) -> Vec<DVector<f64>> {
         assert_eq!(bounds.len(), self.dimension);
-        let threshold = 0.1; // Use a larger threshold for grid search
+        let threshold = 0.1;
 
-        // Generate grid points
         let mut grid_points = vec![DVector::zeros(self.dimension)];
-        for dim in 0..self.dimension {
-            let (lo, hi) = bounds[dim];
+        for (dim, &(lo, hi)) in bounds.iter().enumerate() {
             let step = (hi - lo) / resolution as f64;
             let mut new_points = Vec::new();
             for pt in &grid_points {
@@ -45,14 +74,19 @@ impl VectorField {
             grid_points = new_points;
         }
 
-        // Also add the origin explicitly
-        grid_points.push(DVector::zeros(self.dimension));
+        // The origin is checked as well, but only when it is inside the box
+        // (earlier releases added it unconditionally).
+        let origin_inside = bounds
+            .iter()
+            .all(|&(lo, hi)| lo.min(hi) <= 0.0 && 0.0 <= lo.max(hi));
+        if origin_inside {
+            grid_points.push(DVector::zeros(self.dimension));
+        }
 
         let mut found: Vec<DVector<f64>> = Vec::new();
         for pt in grid_points {
             let val = (self.f)(&pt);
             if val.norm() < threshold {
-                // Check not too close to existing
                 let is_dup = found.iter().any(|f| (f - &pt).norm() < 0.2);
                 if !is_dup {
                     found.push(pt);
@@ -63,47 +97,44 @@ impl VectorField {
     }
 }
 
-/// Classification of equilibrium points.
+/// Linear (Hartman–Grobman style) classification of an equilibrium.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EquilibriumType {
-    /// Stable node/spiral.
+    /// Every eigenvalue has real part `< −1e-10` (sink: node or spiral).
     Stable,
-    /// Unstable node/spiral.
+    /// Every eigenvalue has real part `> 1e-10` (source: node or spiral).
     Unstable,
-    /// Saddle point.
+    /// At least one eigenvalue with real part `< −1e-10` and one `> 1e-10`.
     Saddle,
-    /// Center (neutrally stable).
+    /// Every eigenvalue purely imaginary and nonzero (`|Re| ≤ 1e-10`,
+    /// `|Im| > 1e-10`). A *linear* centre; the nonlinear flow may still
+    /// spiral.
     Center,
-    /// Degenerate (need higher-order analysis).
+    /// Anything else: a zero eigenvalue with no opposite-sign pair,
+    /// a non-square or non-finite Jacobian.
     Degenerate,
 }
 
-/// Analyze an equilibrium point using linearization.
-pub fn classify_equilibrium(jacobian: &nalgebra::DMatrix<f64>) -> EquilibriumType {
+/// Classify an equilibrium from the Jacobian `J = DV(p)` using the real
+/// parts of its **complex** eigenvalues (Schur decomposition).
+///
+/// Earlier releases called `symmetric_eigen`, which reads only the lower
+/// triangle and is wrong for non-symmetric `J`: the rotation `(−y, x)` was
+/// reported as a saddle and the stable spiral `[[−1,−2],[2,−1]]` as a
+/// saddle. Never panics; non-square or non-finite input is `Degenerate`.
+/// O(n³).
+pub fn classify_equilibrium(jacobian: &DMatrix<f64>) -> EquilibriumType {
     let n = jacobian.nrows();
-    if n != jacobian.ncols() {
+    if n != jacobian.ncols() || n == 0 || jacobian.iter().any(|x| !x.is_finite()) {
         return EquilibriumType::Degenerate;
     }
+    let tol = 1e-10;
+    let eig = jacobian.complex_eigenvalues();
 
-    // Compute eigenvalues
-    let eigen = jacobian.clone().symmetric_eigen();
-    let eigenvalues = eigen.eigenvalues;
-
-    let mut real_parts: Vec<f64> = Vec::new();
-    let mut has_imaginary = false;
-
-    // For a general matrix, we'd need complex eigenvalues.
-    // For symmetric matrices, eigenvalues are real.
-    // We'll use the real eigenvalues from symmetric decomposition.
-    for i in 0..eigenvalues.len() {
-        let ev = eigenvalues[i];
-        real_parts.push(ev);
-    }
-
-    let all_negative = real_parts.iter().all(|&r| r < -1e-10);
-    let all_positive = real_parts.iter().all(|&r| r > 1e-10);
-    let has_negative = real_parts.iter().any(|&r| r < -1e-10);
-    let has_positive = real_parts.iter().any(|&r| r > 1e-10);
+    let has_negative = eig.iter().any(|z| z.re < -tol);
+    let has_positive = eig.iter().any(|z| z.re > tol);
+    let all_negative = eig.iter().all(|z| z.re < -tol);
+    let all_positive = eig.iter().all(|z| z.re > tol);
 
     if all_negative {
         EquilibriumType::Stable
@@ -111,17 +142,16 @@ pub fn classify_equilibrium(jacobian: &nalgebra::DMatrix<f64>) -> EquilibriumTyp
         EquilibriumType::Unstable
     } else if has_negative && has_positive {
         EquilibriumType::Saddle
+    } else if eig.iter().all(|z| z.re.abs() <= tol && z.im.abs() > tol) {
+        EquilibriumType::Center
     } else {
-        let all_near_zero = real_parts.iter().all(|&r| r.abs() < 1e-10);
-        if all_near_zero {
-            EquilibriumType::Center
-        } else {
-            EquilibriumType::Degenerate
-        }
+        EquilibriumType::Degenerate
     }
 }
 
-/// Integrate an integral curve of a vector field using RK4.
+/// Classical fixed-step RK4 from `start`; returns `steps + 1` points
+/// (start included). Global error O(dt⁴) for smooth `V`. Negative `dt`
+/// integrates backward.
 pub fn integral_curve(
     vf: &VectorField,
     start: &DVector<f64>,
@@ -146,7 +176,8 @@ pub fn integral_curve(
     curve
 }
 
-/// The divergence of a vector field (using finite differences).
+/// `div V(p) = Σ ∂V_i/∂x_i` by central differences with step `h`
+/// (error O(h²); round-off grows as `h → 0`, `h ≈ 1e-5` is typical).
 pub fn divergence(vf: &VectorField, p: &DVector<f64>, h: f64) -> f64 {
     let mut div = 0.0;
     for i in 0..vf.dimension {
@@ -161,7 +192,10 @@ pub fn divergence(vf: &VectorField, p: &DVector<f64>, h: f64) -> f64 {
     div
 }
 
-/// The curl of a 2D vector field (scalar curl = ∂V₂/∂x - ∂V₁/∂y).
+/// Scalar curl `∂V₂/∂x − ∂V₁/∂y` of a planar field by central differences.
+///
+/// # Panics
+/// If `vf.dimension != 2`.
 pub fn curl_2d(vf: &VectorField, p: &DVector<f64>, h: f64) -> f64 {
     assert_eq!(vf.dimension, 2);
     let mut px = p.clone();
@@ -178,17 +212,19 @@ pub fn curl_2d(vf: &VectorField, p: &DVector<f64>, h: f64) -> f64 {
     dv2_dx - dv1_dy
 }
 
-/// Predefined: constant vector field on R^n.
+/// The constant field `V(x) = value` on `Rⁿ`.
 pub fn constant_vector_field(n: usize, value: DVector<f64>) -> VectorField {
-    VectorField::new(&format!("constant_{}d", n), n, move |_: &DVector<f64>| value.clone())
+    VectorField::new(&format!("constant_{}d", n), n, move |_: &DVector<f64>| {
+        value.clone()
+    })
 }
 
-/// Predefined: radial vector field V(x) = x.
+/// The radial field `V(x) = x` (source at the origin, divergence `n`).
 pub fn radial_vector_field(n: usize) -> VectorField {
     VectorField::new(&format!("radial_{}d", n), n, |p: &DVector<f64>| p.clone())
 }
 
-/// Predefined: rotational vector field on R^2: V(x,y) = (-y, x).
+/// The rotation field `V(x, y) = (−y, x)` (linear centre, curl 2).
 pub fn rotational_vector_field() -> VectorField {
     VectorField::new("rotational_2d", 2, |p: &DVector<f64>| {
         DVector::from_vec(vec![-p[1], p[0]])
@@ -212,12 +248,20 @@ mod tests {
     fn test_radial_equilibrium() {
         let vf = radial_vector_field(2);
         let eqs = vf.find_equilibria_grid(&[(-1.0, 1.0), (-1.0, 1.0)], 20);
-        assert!(!eqs.is_empty(), "Origin should be an equilibrium of radial field");
+        assert!(
+            !eqs.is_empty(),
+            "Origin should be an equilibrium of radial field"
+        );
         // The origin should be near (0,0)
-        let closest = eqs.iter().min_by(|a, b| {
-            a.norm().partial_cmp(&b.norm()).unwrap()
-        }).unwrap();
-        assert!(closest.norm() < 0.2, "Equilibrium near origin: {:?}", closest);
+        let closest = eqs
+            .iter()
+            .min_by(|a, b| a.norm().partial_cmp(&b.norm()).unwrap())
+            .unwrap();
+        assert!(
+            closest.norm() < 0.2,
+            "Equilibrium near origin: {:?}",
+            closest
+        );
     }
 
     #[test]

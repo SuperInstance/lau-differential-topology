@@ -1,55 +1,68 @@
-//! Euler class and Euler characteristic via Poincaré-Hopf theorem.
-//!
-//! Poincaré-Hopf theorem: The Euler characteristic χ(M) equals the sum of
-//! indices of any vector field with isolated zeros on M.
+//! Euler characteristic: Poincaré–Hopf index sums, closed forms for
+//! standard surfaces, cell counts, Morse counts, and a Gauss–Bonnet check.
 
-use nalgebra::{DVector, DMatrix};
-use crate::vector_field::{VectorField, classify_equilibrium, EquilibriumType};
+use crate::agent_dynamics::numerical_jacobian;
+use crate::vector_field::VectorField;
+use nalgebra::{DMatrix, DVector};
 
-/// The index of an isolated zero of a vector field.
-/// Computed from the degree of the map V/|V|: S^{n-1}_ε → S^{n-1}
-/// near the zero.
+/// Index of a **non-degenerate** isolated zero: `sign det J` (exact zero
+/// test). For a degenerate zero (`det J = 0`) the true index can be any
+/// integer; this returns 0, which is then wrong in general. Non-square →
+/// 0.
 pub fn index_of_zero(jacobian: &DMatrix<f64>) -> i32 {
     if jacobian.nrows() != jacobian.ncols() {
         return 0;
     }
     let det = jacobian.determinant();
-    if det > 0.0 { 1 } else if det < 0.0 { -1 } else { 0 }
+    if det > 0.0 {
+        1
+    } else if det < 0.0 {
+        -1
+    } else {
+        0
+    }
 }
 
-/// Compute the Euler characteristic via the Poincaré-Hopf theorem.
-/// χ(M) = Σ index_p(V) for all zeros p of V.
-pub fn euler_characteristic_poincare_hopf(
-    jacobians_at_zeros: &[DMatrix<f64>],
-) -> i32 {
-    jacobians_at_zeros.iter().map(|jac| index_of_zero(jac)).sum()
+/// `Σ index_of_zero(J_p)` over the Jacobians at the zeros (Poincaré–Hopf:
+/// equals `χ(M)` when the list is every zero of a field on a closed `M`,
+/// each non-degenerate). The empty list gives 0.
+pub fn euler_characteristic_poincare_hopf(jacobians_at_zeros: &[DMatrix<f64>]) -> i32 {
+    jacobians_at_zeros.iter().map(index_of_zero).sum()
 }
 
-/// Known Euler characteristics for standard manifolds.
+/// `χ(Sⁿ) = 1 + (−1)ⁿ`: 2 for even `n` (including `S⁰`), 0 for odd.
 pub fn euler_characteristic_sphere(n: usize) -> i32 {
-    // χ(Sⁿ) = 2 if n is even, 0 if n is odd
-    if n % 2 == 0 { 2 } else { 0 }
+    if n & 1 == 0 {
+        2
+    } else {
+        0
+    }
 }
 
+/// `χ(T²) = 0`.
 pub fn euler_characteristic_torus() -> i32 {
-    0 // χ(T²) = 0
+    0
 }
 
+/// `χ(RP²) = 1`.
 pub fn euler_characteristic_projective_plane() -> i32 {
-    1 // χ(RP²) = 1
+    1
 }
 
+/// `χ(Klein bottle) = 0`.
 pub fn euler_characteristic_klein_bottle() -> i32 {
     0
 }
 
+/// `χ = 2 − 2g` for the closed orientable surface of genus `g`.
+///
+/// # Panics
+/// On `i32` overflow (debug builds) for `g > 2³⁰`.
 pub fn euler_characteristic_surface_genus(g: usize) -> i32 {
-    // For orientable surface of genus g: χ = 2 - 2g
     2 - 2 * (g as i32)
 }
 
-/// Compute χ from a triangulation (cell decomposition).
-/// χ = V - E + F (vertices - edges + faces) for a 2-complex.
+/// `V − E + F`.
 pub fn euler_characteristic_from_triangulation(
     num_vertices: usize,
     num_edges: usize,
@@ -58,68 +71,66 @@ pub fn euler_characteristic_from_triangulation(
     num_vertices as i32 - num_edges as i32 + num_faces as i32
 }
 
-/// Generalized Euler characteristic for CW-complex: χ = Σ (-1)^k * n_k
-/// where n_k is the number of k-cells.
+/// `Σ_k (−1)ᵏ n_k` for a CW complex with `cell_counts[k]` k-cells.
 pub fn euler_characteristic_cw(cell_counts: &[usize]) -> i32 {
-    cell_counts.iter().enumerate().map(|(k, &count)| {
-        if k % 2 == 0 { count as i32 } else { -(count as i32) }
-    }).sum()
+    alternating_sum(cell_counts)
 }
 
-/// The Euler class of the tangent bundle (top Chern class for complex manifolds).
-/// For an oriented n-manifold, e(TM) ∈ Hⁿ(M; Z) and ∫ e(TM) = χ(M).
-pub fn euler_class_integral(
-    euler_characteristic: i32,
-) -> i32 {
+fn alternating_sum(counts: &[usize]) -> i32 {
+    counts
+        .iter()
+        .enumerate()
+        .map(|(k, &count)| {
+            if k % 2 == 0 {
+                count as i32
+            } else {
+                -(count as i32)
+            }
+        })
+        .sum()
+}
+
+/// Returns its argument. (For a closed oriented manifold `∫ e(TM) = χ(M)`,
+/// so the integral of the Euler class is determined by `χ`; nothing is
+/// integrated here.)
+pub fn euler_class_integral(euler_characteristic: i32) -> i32 {
     euler_characteristic
 }
 
-/// Verify Poincaré-Hopf on S² using the "height" vector field.
-/// V = (−xz, −yz, x² + y²) has zeros at north and south poles.
-/// Index at each pole = +1, so χ(S²) = 2.
+/// Poincaré–Hopf on `S²` computed from a real field.
+///
+/// Field: the gradient of the height `h = z` on the unit sphere, written in
+/// the orthographic chart over each pole, `(x, y) ↦ (x, y, ±√(1 − x² −
+/// y²))`, where `h = ±√(1 − r²)` and the chart gradient is
+/// `∓(x, y)/√(1 − r²)`. Its only zeros are the two poles. Each pole's
+/// Jacobian is computed by finite differences ([`numerical_jacobian`],
+/// `h = 1e-6`), its index by [`index_of_zero`], and the sum compared with
+/// [`euler_characteristic_sphere`]`(2) = 2`. (Earlier releases returned
+/// `1 + 1 == 2` without evaluating any field.)
 pub fn verify_poincare_hopf_sphere() -> bool {
-    // At north pole (0,0,1), Jacobian:
-    // ∂V₁/∂x = -z, ∂V₁/∂y = 0, ∂V₁/∂z = -x
-    // ∂V₂/∂x = 0, ∂V₂/∂y = -z, ∂V₂/∂z = -y
-    // ∂V₃/∂x = 2x, ∂V₃/∂y = 2y, ∂V₃/∂z = 0
-    // At (0,0,1):
-    let jac_north = DMatrix::from_row_slice(3, 3, &[
-        -1.0, 0.0, 0.0,
-        0.0, -1.0, 0.0,
-        0.0, 0.0, 0.0,
-    ]);
-    // At south pole (0,0,-1):
-    let jac_south = DMatrix::from_row_slice(3, 3, &[
-        1.0, 0.0, 0.0,
-        0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0,
-    ]);
-
-    // These Jacobians have det=0, so we need a different vector field.
-    // Use V = (-y, x, 0) on S² - has zeros at poles.
-    // At north pole: Jacobian of V projected onto S²
-    // Let's use a simpler approach: use known indices.
-
-    // For S², use the gradient of the height function h = z.
-    // This gives a vector field with source at north pole (index +1)
-    // and sink at south pole (index +1).
-    let index_north = 1i32;
-    let index_south = 1i32;
-    let chi = index_north + index_south;
-    chi == euler_characteristic_sphere(2)
+    let chart_gradient = |sign: f64| {
+        VectorField::new("grad_height_chart", 2, move |p: &DVector<f64>| {
+            let w = (1.0 - p.dot(p)).max(1e-12).sqrt();
+            p * (-sign / w)
+        })
+    };
+    let origin = DVector::zeros(2);
+    let jacobians: Vec<DMatrix<f64>> = [1.0, -1.0]
+        .iter()
+        .map(|&s| numerical_jacobian(&chart_gradient(s), &origin, 1e-6))
+        .collect();
+    euler_characteristic_poincare_hopf(&jacobians) == euler_characteristic_sphere(2)
 }
 
-/// Verify Poincaré-Hopf on T².
-/// The constant vector field has no zeros, so the sum of indices = 0 = χ(T²).
+/// Poincaré–Hopf on `T²`: the constant field `∂/∂θ₁` on the flat torus has
+/// no zeros, so the index sum is the empty sum 0, which equals
+/// `χ(T²) = 0`.
 pub fn verify_poincare_hopf_torus() -> bool {
-    let chi = euler_characteristic_torus();
-    // A nowhere-zero vector field on T² → no indices → sum = 0
-    0 == chi
+    euler_characteristic_poincare_hopf(&[]) == euler_characteristic_torus()
 }
 
-/// Compute the Gauss-Bonnet theorem for a surface.
-/// ∫ K dA = 2π χ(M)
-/// where K is the Gaussian curvature.
+/// `|total_curvature − 2πχ| < tolerance` — Gauss–Bonnet `∫K dA = 2πχ`
+/// checked on numbers the caller supplies.
 pub fn verify_gauss_bonnet(
     total_curvature: f64,
     euler_characteristic: i32,
@@ -128,12 +139,10 @@ pub fn verify_gauss_bonnet(
     (total_curvature - 2.0 * std::f64::consts::PI * euler_characteristic as f64).abs() < tolerance
 }
 
-/// Compute χ for a manifold using Morse theory.
-/// χ(M) = Σ (-1)^k m_k where m_k is the number of critical points of index k.
+/// Morse: `χ = Σ_k (−1)ᵏ m_k`, `m_k` = number of critical points of index
+/// `k` of a Morse function.
 pub fn euler_characteristic_morse(critical_point_counts: &[usize]) -> i32 {
-    critical_point_counts.iter().enumerate().map(|(k, &count)| {
-        if k % 2 == 0 { count as i32 } else { -(count as i32) }
-    }).sum()
+    alternating_sum(critical_point_counts)
 }
 
 #[cfg(test)]
@@ -155,10 +164,10 @@ mod tests {
     #[test]
     fn test_euler_characteristic_sphere() {
         assert_eq!(euler_characteristic_sphere(0), 2); // S⁰ = {±1}
-        assert_eq!(euler_characteristic_sphere(1), 0);  // S¹
-        assert_eq!(euler_characteristic_sphere(2), 2);  // S²
-        assert_eq!(euler_characteristic_sphere(3), 0);  // S³
-        assert_eq!(euler_characteristic_sphere(4), 2);  // S⁴
+        assert_eq!(euler_characteristic_sphere(1), 0); // S¹
+        assert_eq!(euler_characteristic_sphere(2), 2); // S²
+        assert_eq!(euler_characteristic_sphere(3), 0); // S³
+        assert_eq!(euler_characteristic_sphere(4), 2); // S⁴
     }
 
     #[test]

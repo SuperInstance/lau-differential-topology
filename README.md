@@ -1,348 +1,340 @@
 # lau-differential-topology
 
-A Rust library for **differential topology**: smooth manifolds, tangent bundles, differential forms, Stokes' theorem, transversality, degree theory, and the Euler characteristic via Poincaré–Hopf.
-
-Built on `nalgebra` for linear algebra and `serde` for serialization.
-
----
-
-## What This Does
-
-This crate provides the building blocks of differential topology as composable Rust types:
-
-| Module | What you get |
-|---|---|
-| `smooth_manifold` | Charts, atlases, transition maps, and pre-built manifolds (Sⁿ, T², Rⁿ) |
-| `tangent` | Tangent vectors, tangent/cotangent spaces, tangent bundles, pushforwards |
-| `vector_field` | Smooth vector fields, integral curves (RK4), equilibrium classification, divergence, curl |
-| `differential_form` | k-forms, wedge product, exterior derivative, pullback, Hodge star, volume/symplectic forms |
-| `stokes` | Integration of forms over parametrized manifolds, line integrals, surface integrals, Stokes/Green/divergence theorem verification |
-| `transversality` | Transverse intersection checking, intersection dimension, intersection number with orientation signs |
-| `degree` | Brouwer degree, winding number, antipodal/reflection degree, local degree, homotopy invariance |
-| `euler` | Euler characteristic (Poincaré–Hopf, triangulation, CW-complex, Morse theory), Gauss–Bonnet verification |
-| `agent_dynamics` | Multi-agent systems on manifolds, flow analysis, Poincaré return maps, Lyapunov exponents |
-
----
-
-## Key Idea
-
-Differential topology studies the global structure of smooth manifolds through smooth maps, vector fields, and differential forms. The central results—Stokes' theorem, the Poincaré–Hopf theorem, degree theory—connect local differential data to global topological invariants.
-
-This library makes those objects and theorems **computable**: you construct manifolds, define vector fields and forms as Rust closures, and then integrate, classify, or verify results numerically.
-
----
-
-## Install
-
-Add to your `Cargo.toml`:
+Differential topology in chart coordinates on `Rⁿ`: atlases given by
+transition Jacobians, tangent vectors and pushforwards, vector fields
+with RK4 flows and linear equilibrium classification, constant-coefficient
+differential forms (wedge, pullback, Hodge star), midpoint-rule
+integration for Stokes/Green checks, transversality rank tests, Brouwer
+degree and winding numbers, and Euler characteristics. Numerical,
+`f64`, built on `nalgebra`.
 
 ```toml
 [dependencies]
-lau-differential-topology = { git = "https://github.com/SuperInstance/lau-differential-topology" }
+lau-differential-topology = "0.1.1"
 ```
 
-Or via crates.io (if published):
+## Why it exists
 
-```toml
-[dependencies]
-lau-differential-topology = "0.1"
-```
+Which global invariants — degree, winding number, Euler characteristic,
+the two sides of Stokes' theorem — can be computed from local
+differential data a program can hold (Jacobians, field values, form
+coefficients)? This crate gives the local objects as plain `nalgebra`
+values and evaluates the classical formulas on them.
 
-Requires Rust 2021 edition.
+What it deliberately is not:
 
----
+- **Not symbolic.** No expression trees, no automatic differentiation.
+  Derivatives are either supplied by the caller (Jacobian closures, form
+  coefficients) or taken by finite differences.
+- **Not a manifold library with point maps.** An `Atlas` stores
+  transition *Jacobians* only; points are never mapped between charts.
+- **Not a mesh / simplicial-complex library.** Euler characteristics
+  from cell counts are arithmetic on counts the caller provides.
+- **Not a certified prover.** Every `verify_*` function compares numbers
+  with a tolerance; several only compare numbers the caller computed (see
+  API guide). A `true` is evidence, not proof.
 
-## Quick Start
+## Theory
 
-### Build a manifold and inspect its atlas
+### Conventions
+
+- Coordinates are 0-based: `x₀, …, x_{n−1}`.
+- Jacobians: `J[(i, j)] = ∂f_i/∂x_j` (row = output, column = input).
+- A k-form on `Rⁿ` is a `Vec<f64>` of `C(n, k)` coefficients on
+  `dx_I = dx_{i₁}∧…∧dx_{i_k}`, `i₁ < … < i_k`, multi-indices in
+  **lexicographic** order. For `n = 3, k = 2`: `[dx₀∧dx₁, dx₀∧dx₂, dx₁∧dx₂]`.
+  Coefficients are constants: a `DifferentialForm` is the exterior
+  algebra at one point.
+- Orientation of `Rⁿ`: `dx₀∧…∧dx_{n−1}`; of `[0,1]ᵏ`: `du₁∧…∧du_k`.
+- `symplectic_form(n)` uses **interleaved** coordinates
+  `(x₁, y₁, x₂, y₂, …)`: `ω = Σ dx_{2i} ∧ dx_{2i+1}`.
+
+### Statements implemented, and how they are checked
+
+1. **Wedge** `dx_I ∧ dx_J = sgn(σ) dx_{I∪J}` (σ sorts `(I, J)`; 0 if
+   `I ∩ J ≠ ∅`). *Graded commutativity* `α∧β = (−1)^{kl} β∧α`: tested
+   exhaustively over every pair of basis forms on `R⁴`.
+2. **Hodge star** `⋆dx_I = sgn(I, Iᶜ) dx_{Iᶜ}`, characterised by
+   `α ∧ ⋆α = |α|² vol`; hence `⋆⋆ = (−1)^{k(n−k)}`. On `R²`:
+   `⋆dx = dy`, `⋆dy = −dx`; on `R³`: `⋆dx = dy∧dz`. Both identities
+   tested exhaustively on all 63 basis k-forms with `0 ≤ k ≤ n ≤ 5`.
+3. **Pullback** `(F*ω)_J = Σ_I ω_I det J[I, J]`. For `ω = vol` and
+   square `J`, `F*vol = det J · vol` (tested, `det = 7`).
+4. **d on 0- and 1-forms** from caller-supplied derivatives:
+   `df = Σ ∂_i f dx_i`; `d(Σ f_i dx_i) = Σ_{i<j}(∂_i f_j − ∂_j f_i)
+   dx_i∧dx_j`. `d∘d = 0` appears as: the Hessian is symmetric, so
+   `d_1form(Hessian) = 0` (tested).
+5. **Stereographic transition** on `Sⁿ`: inversion `x ↦ x/|x|²`, Jacobian
+   `(|x|²δ_ab − 2x_a x_b)/|x|⁴`, exact for every `n ≥ 1`. Inversion is an
+   involution, so `J(x)·J(x/|x|²) = I` (tested `n = 1..6`).
+6. **Linear classification** of an equilibrium from the complex
+   eigenvalues of `J` (Schur): all `Re < −1e-10` stable; all `> 1e-10`
+   unstable; both signs saddle; all purely imaginary nonzero centre;
+   otherwise degenerate. Hartman–Grobman makes the first three
+   conclusions valid for the nonlinear flow near a hyperbolic
+   equilibrium; "centre" is a statement about the linearisation only.
+7. **Brouwer degree** `deg f = Σ_{p∈f⁻¹(q)} sign det Df(p)` over
+   preimages the caller supplies. **Winding number**
+   `(1/2π)∮(Δx dy − Δy dx)/r²` by a periodic Riemann sum on `[0, 2π)`;
+   for a smooth closed curve the error decays exponentially in the
+   sample count.
+8. **Poincaré–Hopf** `χ(M) = Σ index_p(V)` with `index = sign det DV(p)`
+   at non-degenerate zeros. `verify_poincare_hopf_sphere` evaluates the
+   gradient of the height function in orthographic charts over both
+   poles, finite-differences its Jacobians, and sums the indices
+   (`1 + 1 = 2 = χ(S²)`).
+9. **Euler characteristic** `V − E + F`, `Σ(−1)ᵏ n_k` (cells), `Σ(−1)ᵏ
+   m_k` (Morse critical points), `2 − 2g`, `1 + (−1)ⁿ` for `Sⁿ`.
+10. **Stokes / Green** `∫_∂M ω = ∫_M dω` — computed side by side with
+    `line_integral` and `integrate_2d`/`integrate_form`; the midpoint
+    rule is O(h²) in general and spectrally accurate on smooth periodic
+    integrands over a full period.
+
+## Worked example
+
+Green's theorem for `ω = −y dx + x dy` on the unit disk:
+`dω = 2 dx∧dy`, so both sides equal `2·π = 2π`. The boundary side with
+a 64-point midpoint rule is `6.283185307179586`, equal to `2π` in `f64`
+(periodic integrand). The rotation field `(−y, x)` has Jacobian
+`[[0, −1], [1, 0]]` with eigenvalues `±i`: a centre. Its Poincaré return
+to `y = 0` from `(1, 0)` with `dt = 0.01` lands at `x = 0.999989147`
+(chord interpolation error ≈ `dt²/8`). Numbers from
+`cargo run --example measure` (single-threaded, deterministic arithmetic; measured on an x86-64 Linux (WSL2) host, 2026-12-27).
 
 ```rust
-use lau_differential_topology::sphere_manifold_2d;
+use lau_differential_topology::*;
+use nalgebra::{DMatrix, DVector};
 
-let s2 = sphere_manifold_2d(); // S² with two stereographic charts
-assert_eq!(s2.dimension(), 2);
-assert_eq!(s2.atlas.charts.len(), 2);
-```
+let tau = 2.0 * std::f64::consts::PI;
 
-### Define a vector field, find equilibria, classify them
-
-```rust
-use lau_differential_topology::{VectorField, classify_equilibrium};
-use nalgebra::DVector;
-
-// V(x,y) = (x, -y) — saddle at origin
-let vf = VectorField::new("saddle", 2, |p: &DVector<f64>| {
-    DVector::from_vec(vec![p[0], -p[1]])
-});
-
-let eqs = vf.find_equilibria_grid(&[(-2.0, 2.0), (-2.0, 2.0)], 30);
-for eq in &eqs {
-    let jac = /* numerical jacobian or analytic */;
-    println!("{:?} at {:?}", classify_equilibrium(&jac), eq);
-}
-```
-
-### Compute a line integral (verify Green's theorem)
-
-```rust
-use lau_differential_topology::line_integral;
-use nalgebra::DVector;
-
-// ∫_∂D (−y dx + x dy) around the unit circle = 2π
-let result = line_integral(
+// Boundary side of Green's theorem.
+let boundary = line_integral(
     &|p: &DVector<f64>| DVector::from_vec(vec![-p[1], p[0]]),
-    &|t: f64| DVector::from_vec(vec![t.cos(), t.sin()]),
-    &|t: f64| DVector::from_vec(vec![-t.sin(), t.cos()]),
-    0.0, 2.0 * std::f64::consts::PI, 1000,
-);
-assert!((result - 2.0 * std::f64::consts::PI).abs() < 0.01);
-```
-
-### Compute winding number and Brouwer degree
-
-```rust
-use lau_differential_topology::{winding_number, brouwer_degree};
-use nalgebra::{DVector, DMatrix};
-
-let wn = winding_number(
     &|t| DVector::from_vec(vec![t.cos(), t.sin()]),
     &|t| DVector::from_vec(vec![-t.sin(), t.cos()]),
-    &DVector::from_vec(vec![0.0, 0.0]),
-    1000,
+    0.0, tau, 64,
 );
-assert!((wn - 1.0).abs() < 0.01);
+assert!((boundary - tau).abs() < 1e-12);
 
-// f(z) = z² on S¹ has degree 2
-let deg = brouwer_degree(
-    &|p| { /* z² normalized */ },
-    &|p| { /* Jacobian */ },
-    &DVector::from_vec(vec![1.0, 0.0]),
-    &vec![DVector::from_vec(vec![1.0, 0.0]), DVector::from_vec(vec![-1.0, 0.0])],
-);
-assert_eq!(deg, 2);
+// Interior side: dω from the Jacobian of (f₀, f₁) = (−y, x).
+let d_omega = d_1form(&DMatrix::from_row_slice(2, 2, &[0.0, -1.0, 1.0, 0.0]));
+assert_eq!(d_omega.components, vec![2.0]);          // 2 dx∧dy
+// ∫_disk 2 dA = 2π
+assert!(verify_stokes_1form(&|_| DifferentialForm::zero(1, 2),
+                            &|_| DifferentialForm::zero(2, 2),
+                            boundary, d_omega.components[0] * std::f64::consts::PI, 1e-9));
+
+// Classify the rotation's equilibrium.
+let vf = rotational_vector_field();
+let j = numerical_jacobian(&vf, &DVector::zeros(2), 1e-6);
+assert_eq!(classify_equilibrium(&j), EquilibriumType::Center);
+
+// One full period back to the section y = 0.
+let r = poincare_return(&vf, &DVector::from_vec(vec![1.0, 0.0]),
+                        &DVector::from_vec(vec![0.0, 1.0]), &DVector::zeros(2),
+                        0.01, 1000).unwrap();
+assert!((r[0] - 1.0).abs() < 1e-4);
+
+// Hodge star on R²: ⋆dx = dy, ⋆dy = −dx.
+let dx = DifferentialForm::from_components(1, 2, vec![1.0, 0.0]);
+assert_eq!(hodge_star(&dx).components, vec![0.0, 1.0]);
+
+// Degree 2 of z ↦ z² at the regular value 1: preimages ±1, det Df = 4 > 0 at both.
+let sq = |p: &DVector<f64>| DVector::from_vec(vec![p[0]*p[0] - p[1]*p[1], 2.0*p[0]*p[1]]);
+let dsq = |p: &DVector<f64>| DMatrix::from_row_slice(2, 2,
+    &[2.0*p[0], -2.0*p[1], 2.0*p[1], 2.0*p[0]]);
+let pre = [DVector::from_vec(vec![1.0, 0.0]), DVector::from_vec(vec![-1.0, 0.0])];
+assert_eq!(brouwer_degree(&sq, &dsq, &DVector::from_vec(vec![1.0, 0.0]), &pre), 2);
+
+// Poincaré–Hopf and friends.
+assert!(verify_poincare_hopf_sphere());
+assert_eq!(euler_characteristic_from_triangulation(4, 6, 4), 2); // tetrahedron
+assert_eq!(euler_characteristic_morse(&[1, 2, 1]), 0);            // upright torus
+
+// Exact stereographic transition on S¹: x ↦ 1/x has derivative −1/x².
+let s1 = n_sphere_manifold(1);
+let jt = s1.atlas.transition_jacobian(0, 1, &DVector::from_vec(vec![2.0])).unwrap();
+assert_eq!(jt[(0, 0)], -0.25);
 ```
 
-### Euler characteristic via Poincaré–Hopf
+## API guide
 
-```rust
-use lau_differential_topology::{euler_characteristic_poincare_hopf, euler_characteristic_sphere};
-use nalgebra::DMatrix;
+All items are re-exported at the crate root. "Panics" lists every
+`assert!`/index panic path; functions not listed never panic on finite
+input (caller closures aside).
 
-// S²: two zeros of the height field, each with index +1
-let chi = euler_characteristic_poincare_hopf(&[
-    DMatrix::identity(2, 2), // index +1 at south pole
-    DMatrix::identity(2, 2), // index +1 at north pole
-]);
-assert_eq!(chi, 2);
-assert_eq!(euler_characteristic_sphere(2), 2);
-```
+**`smooth_manifold`** — `Chart { dimension, name }`;
+`TransitionMap { from_chart, to_chart, jacobian_fn: JacobianFn }` (not
+`Clone`); `Atlas::{new(n), add_chart(&str) -> usize,
+add_transition(i, j, impl Fn(&DVector<f64>) -> DMatrix<f64>),
+transition_jacobian(i, j, &p) -> Option<DMatrix<f64>>}` — `None` if no
+transition either way or the reverse Jacobian is singular; the inverse
+fallback reads `p` in chart `j`. `SmoothManifold::{new, dimension}`.
+Builders: `circle_manifold()`, `sphere_manifold_2d()`,
+`torus_manifold()`, `n_sphere_manifold(n)`, `euclidean_manifold(n)`,
+and `stereographic_transition_jacobian(&p)` (zero matrix at the origin).
 
-### Run a multi-agent system on a vector field
+**`tangent`** — `TangentVector::new` (panics on length mismatch),
+`add` (panics if base points differ), `scale`, `inner_product`, `norm`;
+`TangentSpace::{new, with_metric, inner_product, zero}` (metric not
+validated); `TangentBundle::{new, element (panics on wrong length),
+projection, fiber}`; `CotangentVector::{new, apply}`;
+`Differential::{new, push_forward_at(&v, f(p)), try_push_forward(&v) ->
+Option<_>, push_forward(&v)}` — `push_forward` keeps `v`'s base point
+and panics unless the Jacobian is square; `try_push_forward` returns
+`None` instead.
 
-```rust
-use lau_differential_topology::{VectorField, AgentSystem};
-use nalgebra::DVector;
+**`vector_field`** — `VectorField::{new(name, n, closure),
+evaluate, find_equilibria_grid(&bounds, resolution)}` (panics if
+`bounds.len() ≠ n`; heuristic, see limitations);
+`classify_equilibrium(&J) -> EquilibriumType` (never panics; non-square
+or non-finite → `Degenerate`); `integral_curve(&vf, &x0, dt, steps)`
+(RK4, `steps + 1` points); `divergence`, `curl_2d` (panics unless
+`n = 2`); `constant_vector_field`, `radial_vector_field`,
+`rotational_vector_field`.
 
-let vf = VectorField::new("swirl", 2, |p: &DVector<f64>| {
-    DVector::from_vec(vec![-p[1], p[0]]) // rotational
-});
+**`differential_form`** — `DifferentialForm::{zero, from_components
+(panics unless len = C(n,k)), at_point, evaluate(&[v]) (panics unless
+k vectors), apply_to_vector (panics unless k = 1), add (panics on
+degree/dimension mismatch), scale}`; `wedge` (panics on dimension
+mismatch; `k+l > n` → empty zero form); `d_from_gradient`, `d_1form`;
+`pullback(&ω, &J)` (panics if `J.nrows() < n`); `hodge_star` (panics if
+`k > n`); `volume_form(n)`, `symplectic_form(n)`.
+`exterior_derivative` is **deprecated**: it always returns the zero form.
 
-let mut sys = AgentSystem::new(vf);
-sys.add_agent(DVector::from_vec(vec![1.0, 0.0]));
-sys.add_agent(DVector::from_vec(vec![0.0, 1.0]));
+**`stokes`** — `ParametrizedManifold` (fn pointers),
+`integrate_form(&ω, &φ, res)` (degree ≠ k → 0.0; res = 0 → 0.0);
+`integrate_1d`, `integrate_2d` (`n = 0` → NaN), `line_integral`,
+`surface_integral_2form` (= `integrate_2d`), `surface_area` (uses only
+the partials). `verify_stokes_1form(ω, dω, a, b, tol)` returns
+`|a − b| < tol`; **its form arguments are unused**.
 
-for _ in 0..100 {
-    sys.step_rk4(0.01);
-}
+**`transversality`** — `is_transverse_intersection(n, &T₁, &T₂, tol)`,
+`is_map_transverse_to_submanifold(&df, &T_S, n, tol)` (rank via SVD;
+panic if a basis has `< n` rows); `transverse_intersection_dimension`;
+`find_intersections` (fixed-step gradient descent, not Newton);
+`intersection_number(&[IntersectionPoint])`;
+`orientation_sign(&B, &A)` = `sign det B · sign det A`, 0 if non-square,
+size mismatch, or singular.
 
-let clusters = sys.find_clusters(0.5);
-println!("{} clusters formed", clusters.len());
-```
+**`degree`** — `brouwer_degree`, `degree_numerical` (panic if `Df` not
+square); `winding_number` (curve on `[0, 2π]`); `local_degree` (dead zone
+`|det| ≤ 1e-10` → 0); `antipodal_degree(n) = (−1)^{n+1}`,
+`identity_degree`, `reflection_degree`, `verify_homotopy_invariance(a, b)
+= (a == b)`. `hopf_invariant` is **deprecated**: it always returns 1.
 
----
+**`euler`** — `index_of_zero` (exact `det = 0` → 0),
+`euler_characteristic_{poincare_hopf, sphere, torus,
+projective_plane, klein_bottle, surface_genus, from_triangulation, cw,
+morse}`, `euler_class_integral` (identity on its argument),
+`verify_poincare_hopf_{sphere, torus}`, `verify_gauss_bonnet(∫K, χ, tol)`.
 
-## API Reference
+**`agent_dynamics`** — `Agent::{new, step (Euler), step_rk4,
+distance_to}`; `AgentSystem::{new, add_agent, step, step_rk4,
+find_clusters(threshold)}` (single-linkage, O(n²)); `analyze_flow`
+(panics if `bounds.len() ≠ n`) → `FlowAnalysis`; `classify_dynamics` →
+`DynamicsType` (`GradientLike` is never returned);
+`numerical_jacobian` (forward differences); `poincare_return` (first
+negative→positive crossing, `Option`); `lyapunov_exponent` (step-length
+growth rate — see limitations).
 
-### `smooth_manifold`
+## Honest limitations
 
-| Type / Function | Description |
-|---|---|
-| `Chart` | A coordinate chart (dimension + name). |
-| `TransitionMap` | A smooth transition φⱼ ∘ φᵢ⁻¹ with Jacobian closure. |
-| `Atlas` | Collection of charts + transitions; `add_chart()`, `add_transition()`, `transition_jacobian()`. |
-| `SmoothManifold` | Manifold = atlas + name; `dimension()`. |
-| `circle_manifold()` | S¹ with two overlapping angle charts. |
-| `sphere_manifold_2d()` | S² with stereographic north/south charts. |
-| `torus_manifold()` | T² with flat angle charts. |
-| `n_sphere_manifold(n)` | Sⁿ with stereographic charts (exact Jacobians for n ≤ 3, identity fallback). |
-| `euclidean_manifold(n)` | Rⁿ with single identity chart. |
+- Forms have constant coefficients; integration and `d` of
+  position-dependent forms go through caller closures and derivatives.
+- `find_equilibria_grid` is a heuristic: it keeps grid midpoints with
+  `|V| < 0.1` (deduplicated at distance 0.2), never refines them, may
+  miss zeros or report near-zeros, and costs `resolution^n` evaluations.
+- `index_of_zero` and `brouwer_degree` assume non-degenerate points;
+  degenerate ones contribute 0, which is wrong in general.
+- `lyapunov_exponent` is **not** a Lyapunov-exponent estimator: it is
+  the mean log growth rate of consecutive step lengths along one
+  trajectory, which equals `λ` for `ẋ = λx` but not in general.
+- `classify_dynamics` is a label from equilibrium types only; it never
+  looks at trajectories.
+- `verify_stokes_1form`, `verify_gauss_bonnet`,
+  `verify_homotopy_invariance`, `euler_class_integral` operate on numbers
+  the caller already computed.
+- Many operations `assert!` (panic) on dimension mismatch rather than
+  returning `Result`; the API guide lists them.
 
-### `tangent`
+Errors corrected in 0.1.1 (each pinned in
+`tests/textbook_invariants.rs`): `classify_equilibrium` used a
+symmetric eigensolver on non-symmetric Jacobians (rotation → "saddle",
+stable spiral → "saddle", zero matrix → "centre"); `hodge_star` carried
+an extra `(−1)^{k(n−k)}` (`⋆dx = −dy` on `R²`); `n_sphere_manifold` used
+`[1]` for `S¹` (true `−1/x²`) and the identity for `n ≥ 4`;
+`TransitionMap::clone` always panicked (impl removed);
+`Differential::push_forward` panicked for every non-square Jacobian
+(added `push_forward_at`, `try_push_forward`); `find_equilibria_grid`
+tested the origin even outside the bounds; `orientation_sign` ignored
+its reference orientation; `poincare_return` accepted a crossing in
+either direction (half-period "returns"); `verify_poincare_hopf_sphere`
+evaluated no field (now computes indices from a real one);
+`exterior_derivative` and `hopf_invariant` were presented as
+computations (now deprecated with honest docs); `find_intersections` was
+documented as Newton's method (it is gradient descent);
+`lyapunov_exponent` was documented as a Lyapunov estimate. The earlier
+README's pseudo-code examples (`/* Jacobian */`) were replaced by the
+compiled example above.
 
-| Type / Function | Description |
-|---|---|
-| `TangentVector` | Tangent vector at a base point: `add()`, `scale()`, `inner_product()`, `norm()`. |
-| `TangentSpace` | Tangent space at a point, optional Riemannian metric: `inner_product(v, w)`, `zero()`. |
-| `TangentBundle` | Tangent bundle TM: `element()`, `projection()`, `fiber()`. |
-| `CotangentVector` | Covector (dual to tangent): `apply(v)`. |
-| `Differential` | Pushforward of a smooth map: `push_forward(v)`. |
+## Not this? Look next
 
-### `vector_field`
+- Need symplectic capacities, Lagrangians, moment maps? Use
+  [lau-symplectic-topology](https://github.com/SuperInstance/lau-symplectic-topology)
+  — this crate only provides the constant form `symplectic_form(n)`.
+  Note the coordinate conventions differ: here `(x₁, y₁, x₂, y₂, …)`
+  interleaved; there `(x₁…xₙ, y₁…yₙ)` block form (`SymplecticForm::standard`).
+- Need Morse functions and critical-point analysis beyond the count
+  `Σ(−1)ᵏmₖ`? Use
+  [lau-morse-theory](https://github.com/SuperInstance/lau-morse-theory).
+- Need cohomology / harmonic forms (`Δ = dδ + δd`) rather than the
+  pointwise Hodge star? Use
+  [lau-hodge-theory](https://github.com/SuperInstance/lau-hodge-theory).
+- Need general ODE solving (adaptive steps, stiff solvers)? Use a
+  dedicated ODE crate; `integral_curve` is fixed-step RK4 only.
 
-| Type / Function | Description |
-|---|---|
-| `VectorField` | Smooth V: Rⁿ → Rⁿ as a closure: `evaluate()`, `find_equilibria_grid()`. |
-| `EquilibriumType` | `Stable`, `Unstable`, `Saddle`, `Center`, `Degenerate`. |
-| `classify_equilibrium(jac)` | Classify equilibrium from Jacobian eigenvalues. |
-| `integral_curve(vf, start, dt, steps)` | RK4 integration of an integral curve. |
-| `divergence(vf, p, h)` | Numerical divergence. |
-| `curl_2d(vf, p, h)` | Numerical scalar curl in 2D. |
-| `constant_vector_field`, `radial_vector_field`, `rotational_vector_field` | Predefined fields. |
+## Goes with
 
-### `differential_form`
+Recipe: define a field as a closure `Fn(&DVector<f64>) -> DVector<f64>`
+→ `VectorField::find_equilibria_grid` (`Vec<DVector<f64>>`) →
+`numerical_jacobian` (`DMatrix<f64>`) → `classify_equilibrium` and
+`index_of_zero` → `euler_characteristic_poincare_hopf` (`i32`), compared
+with a cell count from `euler_characteristic_from_triangulation`. For
+Hamiltonian flows, build the field from `symplectic_form` here or from
+[lau-symplectic-topology](https://github.com/SuperInstance/lau-symplectic-topology)
+(convert the coordinate ordering at the handoff). Critical-point counts
+`[m₀, m₁, …]: &[usize]` from
+[lau-morse-theory](https://github.com/SuperInstance/lau-morse-theory)
+feed `euler_characteristic_morse`.
 
-| Type / Function | Description |
-|---|---|
-| `DifferentialForm` | A k-form on Rⁿ: `evaluate()`, `apply_to_vector()`, `add()`, `scale()`. |
-| `wedge(α, β)` | Wedge product (k-form) ∧ (l-form) → (k+l)-form. |
-| `d_from_gradient(∇f)` | Exterior derivative of a 0-form. |
-| `d_1form(J)` | Exterior derivative of a 1-form from its Jacobian. |
-| `pullback(ω, J)` | Pullback of a k-form by a smooth map with Jacobian J. |
-| `hodge_star(ω)` | Hodge star on Rⁿ with standard metric. |
-| `volume_form(n)`, `symplectic_form(n)` | Standard volume and symplectic forms. |
+## Help improve / expand
 
-### `stokes`
+- **Checked operations.** Add `try_wedge`, `try_pullback`,
+  `try_hodge_star` returning `Option<DifferentialForm>` instead of
+  panicking; pin each `None` case in `tests/textbook_invariants.rs`.
+- **A real exterior derivative.** Add `fn d_numeric(form: &dyn
+  Fn(&DVector<f64>) -> DifferentialForm, p: &DVector<f64>, h: f64) ->
+  DifferentialForm` by central differences; done when `d_numeric∘d_numeric
+  ≈ 0` (|·| < 1e-6) on three test forms on `R³`.
+- **Root refinement.** After `find_equilibria_grid`, run Newton with
+  `numerical_jacobian`; pin that the radial field's zero is found to
+  `< 1e-10`.
+- **Benettin Lyapunov estimator.** New function integrating the
+  variational equation with renormalisation; pin `λ = 1` for
+  `ẋ = x` and `λ₁ ≈ 0.906` for Lorenz (σ=10, ρ=28, β=8/3) within 0.05.
 
-| Type / Function | Description |
-|---|---|
-| `integrate_form(form, manifold, res)` | Integrate a k-form over a parametrized k-manifold. |
-| `integrate_1d(f, a, b, n)` | 1D midpoint rule. |
-| `integrate_2d(f, …)` | 2D midpoint rule. |
-| `line_integral(form, curve, curve', a, b, n)` | Line integral of a 1-form. |
-| `surface_area(surface, ∂u, ∂v, …)` | Surface area of a parametrized surface. |
-| `verify_stokes_1form(…)` | Check ∫_∂M ω ≈ ∫_M dω within tolerance. |
+## References
 
-### `transversality`
+- Milnor, J. W. (1965). *Topology from the Differentiable Viewpoint*.
+  University Press of Virginia. (Degree, Poincaré–Hopf.)
+- Guillemin, V. & Pollack, A. (1974). *Differential Topology*.
+  Prentice-Hall. (Transversality, intersection numbers.)
+- Spivak, M. (1965). *Calculus on Manifolds*. Benjamin. (Forms, Stokes.)
+- Lee, J. M. (2013). *Introduction to Smooth Manifolds*, 2nd ed.
+  Springer GTM 218. (Atlases, Hodge star conventions.)
+- Hirsch, M. W., Smale, S. & Devaney, R. L. (2013). *Differential
+  Equations, Dynamical Systems, and an Introduction to Chaos*, 3rd ed.
+  Academic Press. (Linear classification, Hartman–Grobman.)
 
-| Type / Function | Description |
-|---|---|
-| `is_transverse_intersection(dim, T₁, T₂, tol)` | Check if two submanifolds intersect transversally. |
-| `transverse_intersection_dimension(d₁, d₂, d_M)` | dim(N₁ ∩ N₂) = d₁ + d₂ − d_M. |
-| `is_map_transverse_to_submanifold(df, T_S, dim_N, tol)` | Check if a map is transverse to a submanifold. |
-| `find_intersections(f₁, f₂, guesses, tol, iter)` | Newton-like intersection finder. |
-| `intersection_number(pts)` | Signed count of oriented intersection points. |
-
-### `degree`
-
-| Type / Function | Description |
-|---|---|
-| `brouwer_degree(f, df, rv, preimages)` | Brouwer degree = Σ sign(det(dfᵢ)) over preimages. |
-| `winding_number(γ, γ', z, n)` | Winding number of a closed curve around a point. |
-| `local_degree(J)` | Sign of det(J) (+1, −1, or 0). |
-| `antipodal_degree(n)`, `identity_degree()`, `reflection_degree()` | Named map degrees. |
-| `verify_homotopy_invariance(deg₀, deg₁)` | Assert two degrees are equal (homotopy invariant). |
-
-### `euler`
-
-| Type / Function | Description |
-|---|---|
-| `index_of_zero(J)` | Index of an isolated zero (sign of det). |
-| `euler_characteristic_poincare_hopf(jacobians)` | χ = Σ index(pᵢ). |
-| `euler_characteristic_sphere(n)` | χ(Sⁿ): 2 if n even, 0 if odd. |
-| `euler_characteristic_torus()` | χ(T²) = 0. |
-| `euler_characteristic_surface_genus(g)` | χ = 2 − 2g. |
-| `euler_characteristic_from_triangulation(V, E, F)` | χ = V − E + F. |
-| `euler_characteristic_cw(counts)` | χ = Σ (−1)ᵏ nₖ. |
-| `euler_characteristic_morse(counts)` | χ = Σ (−1)ᵏ mₖ. |
-| `verify_gauss_bonnet(∫K dA, χ, tol)` | Check ∫ K dA = 2πχ. |
-
-### `agent_dynamics`
-
-| Type / Function | Description |
-|---|---|
-| `Agent` | Agent with position/velocity: `step()`, `step_rk4()`, `distance_to()`. |
-| `AgentSystem` | Multi-agent system: `add_agent()`, `step()`, `step_rk4()`, `find_clusters()`. |
-| `FlowAnalysis` | Result of `analyze_flow()`: equilibria, classifications, trajectories. |
-| `DynamicsType` | `Convergent`, `Divergent`, `Oscillatory`, `Mixed`, `GradientLike`. |
-| `analyze_flow(vf, bounds, …)` | Full flow analysis: find equilibria, classify, generate trajectories. |
-| `numerical_jacobian(vf, p, h)` | Finite-difference Jacobian. |
-| `poincare_return(vf, start, …)` | Poincaré section return map. |
-| `lyapunov_exponent(traj, dt)` | Estimate Lyapunov exponent from a trajectory. |
-
----
-
-## How It Works
-
-The library is organized in layers, mirroring the mathematical progression:
-
-1. **Manifolds** (`smooth_manifold`): A `SmoothManifold` holds an `Atlas` of `Chart`s connected by `TransitionMap`s. Transition Jacobians are stored as closures, so you can encode arbitrary coordinate changes. Pre-built factories (`sphere_manifold_2d`, `torus_manifold`, etc.) give you standard examples immediately.
-
-2. **Tangent structures** (`tangent`): At each point on a manifold, the `TangentSpace` provides a vector space (optionally equipped with a Riemannian metric tensor). The `TangentBundle` collects all tangent spaces. `Differential` implements the pushforward (Jacobian applied to tangent vectors).
-
-3. **Vector fields** (`vector_field`): A `VectorField` wraps a closure `Rⁿ → Rⁿ`. Equilibria are found via grid search; classification uses eigenvalue signs from the symmetric eigendecomposition of the Jacobian. Integral curves are computed with RK4. Divergence and curl use centered finite differences.
-
-4. **Differential forms** (`differential_form`): k-forms are represented as coefficient arrays indexed by lexicographically ordered k-combinations. The `wedge` product merges index sets with shuffle-sign corrections. `pullback` computes minor determinants of the Jacobian. The `hodge_star` maps k-forms to (n−k)-forms using complement indices and permutation signs.
-
-5. **Integration & Stokes** (`stokes`): Forms are integrated by pulling them back through parametrizations and summing over a midpoint-rule grid. `line_integral` computes ∫ ω(γ′(t)) dt. Stokes' theorem is verified numerically by comparing boundary and interior integrals.
-
-6. **Transversality & Degree** (`transversality`, `degree`): Transverse intersection is checked by computing the rank of the combined tangent-space matrix (via SVD). The Brouwer degree counts preimages with sign. The winding number is computed as a line integral of the angular form.
-
-7. **Euler characteristic** (`euler`): Multiple roads to χ: Poincaré–Hopf (sum of zero indices), triangulation (V − E + F), CW decomposition, Morse theory, and Gauss–Bonnet verification.
-
-8. **Agent dynamics** (`agent_dynamics`): An applied layer that puts agents on manifolds, drives them with vector fields (Euler or RK4), and provides tools for flow analysis, clustering, Poincaré maps, and Lyapunov exponent estimation.
-
----
-
-## The Math
-
-### Smooth Manifolds
-An n-dimensional smooth manifold M is a topological space locally homeomorphic to Rⁿ, with smooth (C^∞) transition maps between overlapping charts. An atlas {φᵢ: Uᵢ → Rⁿ} covers M, and the transition maps φⱼ ∘ φᵢ⁻¹ must be smooth with invertible Jacobian.
-
-### Tangent Bundle
-The tangent space T_pM at p ∈ M is an n-dimensional vector space of directional derivatives. The tangent bundle TM = {(p, v) : p ∈ M, v ∈ T_pM} is a 2n-dimensional manifold. A smooth map f: M → N induces a linear pushforward df_p: T_pM → T_{f(p)}N (the Jacobian).
-
-### Differential Forms
-A differential k-form ω at p is an alternating multilinear map (T_pM)ᵏ → R. Forms support the wedge product (α ∧ β is (k+l)-alternating), the exterior derivative d (which raises degree by 1 and satisfies d² = 0), and pullback by smooth maps.
-
-### Stokes' Theorem
-For a compact oriented (k+1)-manifold M with boundary ∂M and a smooth k-form ω:
-
-    ∫_∂M ω = ∫_M dω
-
-This generalizes the fundamental theorem of calculus, Green's theorem, and the divergence theorem.
-
-### Transversality
-Two submanifolds N₁, N₂ ⊂ M intersect transversally at p if T_pN₁ + T_pN₂ = T_pM. Transverse intersections are stable under perturbation. The dimension formula: dim(N₁ ∩ N₂) = dim N₁ + dim N₂ − dim M.
-
-### Degree Theory
-For a smooth map f: M → N between compact oriented n-manifolds, the Brouwer degree counts (with sign) the preimages of a regular value:
-
-    deg(f) = Σ_{p ∈ f⁻¹(q)} sign(det(df_p))
-
-The degree is a homotopy invariant: if f ≃ g, then deg(f) = deg(g).
-
-### Euler Characteristic (Poincaré–Hopf)
-For any vector field V on M with isolated zeros:
-
-    χ(M) = Σ_p index_p(V)
-
-where index_p(V) is the degree of the map V/|V|: S_ε^{n-1} → S^{n-1} around p. For S², χ = 2; for T², χ = 0.
-
-### Gauss–Bonnet
-For a closed oriented surface M with Gaussian curvature K:
-
-    ∫_M K dA = 2π χ(M)
-
----
-
-## License
-
-MIT
-
-## Proving ground
-
-Measured on the ProArt proving ground, 2026-12-27:
-
-- cargo test on ProArt (CARGO_BUILD_JOBS=2): 87 passed, 0 failed.
-- cargo clippy --all-targets: rc=0, 41 warning lines.
-- no example/bench in repo; test counts above are the measured record.
+MIT licensed. Dependencies: `nalgebra` 0.33, `serde`.

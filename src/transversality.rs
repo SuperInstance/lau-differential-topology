@@ -1,91 +1,81 @@
-//! Transversality: generic intersection theory.
+//! Transversality as a rank test on tangent-space bases, dimension
+//! counting, a gradient-descent intersection search, and signed
+//! intersection counts.
 
-use nalgebra::{DVector, DMatrix};
-use crate::tangent::{TangentVector, TangentSpace};
+use nalgebra::{DMatrix, DVector};
 
-/// Check if two submanifolds intersect transversally.
-/// Two submanifolds N₁, N₂ of M intersect transversally at p if:
-/// T_p N₁ + T_p N₂ = T_p M
+/// `true` iff the columns of `tangent_space_1` and `tangent_space_2`
+/// together span `R^ambient_dim`, i.e. `T_pN₁ + T_pN₂ = T_pM`, with
+/// numerical rank counted as singular values `> tolerance`.
 ///
-/// In coordinates: the combined tangent spaces span the full tangent space.
+/// Only the span condition is tested; that `p` lies on both submanifolds is
+/// the caller's responsibility.
+///
+/// # Panics
+/// If either basis has fewer than `ambient_dim` rows.
 pub fn is_transverse_intersection(
     ambient_dim: usize,
-    tangent_space_1: &DMatrix<f64>, // columns are basis vectors of T_p N₁
-    tangent_space_2: &DMatrix<f64>, // columns are basis vectors of T_p N₂
+    tangent_space_1: &DMatrix<f64>,
+    tangent_space_2: &DMatrix<f64>,
     tolerance: f64,
 ) -> bool {
-    // Combine the two tangent space bases
-    let dim1 = tangent_space_1.ncols();
-    let dim2 = tangent_space_2.ncols();
-    let combined_cols = dim1 + dim2;
-
-    let mut combined = DMatrix::zeros(ambient_dim, combined_cols);
-    for i in 0..dim1 {
-        for j in 0..ambient_dim {
-            combined[(j, i)] = tangent_space_1[(j, i)];
-        }
-    }
-    for i in 0..dim2 {
-        for j in 0..ambient_dim {
-            combined[(j, dim1 + i)] = tangent_space_2[(j, i)];
-        }
-    }
-
-    // Check rank = ambient_dim
-    let rank = matrix_rank(&combined, tolerance);
-    rank == ambient_dim
+    let combined = hstack(ambient_dim, tangent_space_1, tangent_space_2);
+    matrix_rank(&combined, tolerance) == ambient_dim
 }
 
-/// Compute the rank of a matrix (numerical).
+fn hstack(rows: usize, a: &DMatrix<f64>, b: &DMatrix<f64>) -> DMatrix<f64> {
+    let (ca, cb) = (a.ncols(), b.ncols());
+    DMatrix::from_fn(rows, ca + cb, |r, c| {
+        if c < ca {
+            a[(r, c)]
+        } else {
+            b[(r, c - ca)]
+        }
+    })
+}
+
+/// Numerical rank: number of singular values `> tolerance`.
 fn matrix_rank(m: &DMatrix<f64>, tolerance: f64) -> usize {
-    let svd = m.clone().svd(true, true);
-    let mut rank = 0;
-    let singular_values = &svd.singular_values;
-    for s in singular_values.iter() {
-        if *s > tolerance {
-            rank += 1;
-        }
+    if m.nrows() == 0 || m.ncols() == 0 {
+        return 0;
     }
-    rank
+    m.clone()
+        .svd(false, false)
+        .singular_values
+        .iter()
+        .filter(|s| **s > tolerance)
+        .count()
 }
 
-/// The dimension of the intersection of two transverse submanifolds.
-/// dim(N₁ ∩ N₂) = dim(N₁) + dim(N₂) - dim(M)
+/// `dim N₁ + dim N₂ − dim M`, the dimension of a transverse intersection.
+/// Negative means a transverse intersection must be empty.
 pub fn transverse_intersection_dimension(dim_n1: usize, dim_n2: usize, dim_m: usize) -> i32 {
     (dim_n1 as i32 + dim_n2 as i32) - dim_m as i32
 }
 
-/// Check if a map f: M -> N is transverse to a submanifold S ⊂ N.
-/// f is transverse to S if for every x with f(x) ∈ S:
-/// Im(df_x) + T_{f(x)} S = T_{f(x)} N
+/// `true` iff `Im(df_x) + T_{f(x)}S = T_{f(x)}N` (rank test as in
+/// [`is_transverse_intersection`]); `df` is `dim_N × dim_M`, `tangent_s`
+/// is `dim_N × dim_S`.
+///
+/// # Panics
+/// If either matrix has fewer than `dim_n` rows.
 pub fn is_map_transverse_to_submanifold(
-    df: &DMatrix<f64>,     // Jacobian of f at x (dim_N × dim_M)
-    tangent_s: &DMatrix<f64>, // Basis for T_{f(x)} S (dim_N × dim_S)
+    df: &DMatrix<f64>,
+    tangent_s: &DMatrix<f64>,
     dim_n: usize,
     tolerance: f64,
 ) -> bool {
-    let dim_df = df.ncols();
-    let dim_s = tangent_s.ncols();
-    let combined_cols = dim_df + dim_s;
-
-    let mut combined = DMatrix::zeros(dim_n, combined_cols);
-    for i in 0..dim_df {
-        for j in 0..dim_n {
-            combined[(j, i)] = df[(j, i)];
-        }
-    }
-    for i in 0..dim_s {
-        for j in 0..dim_n {
-            combined[(j, dim_df + i)] = tangent_s[(j, i)];
-        }
-    }
-
-    let rank = matrix_rank(&combined, tolerance);
-    rank == dim_n
+    let combined = hstack(dim_n, df, tangent_s);
+    matrix_rank(&combined, tolerance) == dim_n
 }
 
-/// Find intersection points of two submanifolds (parametrized).
-/// Uses Newton's method to find zeros of F(x) = G(x) - H(y).
+/// Search for `(x, y)` with `f1(x) = f2(y)` from each initial guess.
+///
+/// Method: **fixed-step gradient descent** (step 0.1) on `‖f1(x) − f2(y)‖`
+/// with central-difference gradients (`ε = 1e-5`) — not Newton's method,
+/// as earlier documentation said. A guess contributes a result only if
+/// `‖f1(x) − f2(y)‖ < tolerance` within `max_iter` steps; non-converging
+/// guesses are dropped silently, duplicates are not merged.
 pub fn find_intersections(
     f1: &dyn Fn(&DVector<f64>) -> DVector<f64>,
     f2: &dyn Fn(&DVector<f64>) -> DVector<f64>,
@@ -94,6 +84,8 @@ pub fn find_intersections(
     max_iter: usize,
 ) -> Vec<(DVector<f64>, DVector<f64>)> {
     let mut results = Vec::new();
+    let eps = 1e-5;
+    let step = 0.1;
 
     for (x0, y0) in initial_guesses {
         let mut x = x0.clone();
@@ -105,34 +97,22 @@ pub fn find_intersections(
                 results.push((x.clone(), y.clone()));
                 break;
             }
-            // Simple gradient descent step
-            let eps = 1e-5;
-            let dim_x = x.len();
-            let dim_y = y.len();
-
-            let mut grad_x = DVector::zeros(dim_x);
-            for i in 0..dim_x {
+            let fy = f2(&y);
+            let fx = f1(&x);
+            let grad_x = DVector::from_fn(x.len(), |i, _| {
                 let mut xp = x.clone();
                 xp[i] += eps;
                 let mut xm = x.clone();
                 xm[i] -= eps;
-                let dp = f1(&xp) - f2(&y);
-                let dm = f1(&xm) - f2(&y);
-                grad_x[i] = (dp.norm() - dm.norm()) / (2.0 * eps);
-            }
-
-            let mut grad_y = DVector::zeros(dim_y);
-            for i in 0..dim_y {
+                ((f1(&xp) - &fy).norm() - (f1(&xm) - &fy).norm()) / (2.0 * eps)
+            });
+            let grad_y = DVector::from_fn(y.len(), |i, _| {
                 let mut yp = y.clone();
                 yp[i] += eps;
                 let mut ym = y.clone();
                 ym[i] -= eps;
-                let dp = f1(&x) - f2(&yp);
-                let dm = f1(&x) - f2(&ym);
-                grad_y[i] = (dp.norm() - dm.norm()) / (2.0 * eps);
-            }
-
-            let step = 0.1;
+                ((&fx - f2(&yp)).norm() - (&fx - f2(&ym)).norm()) / (2.0 * eps)
+            });
             x -= &grad_x * step;
             y -= &grad_y * step;
         }
@@ -141,37 +121,45 @@ pub fn find_intersections(
     results
 }
 
-/// The intersection number of two transverse submanifolds (oriented).
-/// Counts intersections with sign determined by orientation compatibility.
-pub fn intersection_number(
-    intersections: &[IntersectionPoint],
-) -> i32 {
+/// Signed count `Σ sign` of oriented intersection points.
+pub fn intersection_number(intersections: &[IntersectionPoint]) -> i32 {
     intersections.iter().map(|pt| pt.sign).sum()
 }
 
-/// An intersection point with orientation sign.
+/// An intersection point with its orientation sign.
 #[derive(Clone, Debug)]
 pub struct IntersectionPoint {
+    /// Location.
     pub point: DVector<f64>,
-    /// +1 or -1 depending on orientation.
+    /// `+1`, `−1` (or 0 if degenerate, see [`orientation_sign`]).
     pub sign: i32,
 }
 
-/// Compute the orientation sign at an intersection point.
-/// Given the combined tangent space, determine if it matches the ambient orientation.
-pub fn orientation_sign(
-    combined_basis: &DMatrix<f64>,
-    ambient_orientation: &DMatrix<f64>,
-) -> i32 {
-    // Determinant of the change-of-basis matrix
-    // If the combined basis (as columns) has positive determinant relative to ambient, sign = +1
-    if combined_basis.nrows() == combined_basis.ncols() {
-        let det = combined_basis.determinant();
-        if det > 0.0 { 1 } else { -1 }
-    } else {
-        // Non-square: project and check
-        1
+/// Orientation sign of a combined tangent basis relative to a reference
+/// ambient basis: `sign(det(combined_basis)) · sign(det(ambient_orientation))`.
+///
+/// Returns 0 when either matrix is non-square or singular (exact zero
+/// determinant), or the two sizes differ. Earlier releases ignored
+/// `ambient_orientation`, returned `+1` for non-square input and `−1` for a
+/// singular basis.
+pub fn orientation_sign(combined_basis: &DMatrix<f64>, ambient_orientation: &DMatrix<f64>) -> i32 {
+    let sq = |m: &DMatrix<f64>| m.nrows() == m.ncols();
+    if !sq(combined_basis)
+        || !sq(ambient_orientation)
+        || combined_basis.nrows() != ambient_orientation.nrows()
+    {
+        return 0;
     }
+    let sgn = |d: f64| {
+        if d > 0.0 {
+            1
+        } else if d < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
+    sgn(combined_basis.determinant()) * sgn(ambient_orientation.determinant())
 }
 
 #[cfg(test)]
@@ -225,9 +213,18 @@ mod tests {
     #[test]
     fn test_intersection_number() {
         let pts = vec![
-            IntersectionPoint { point: DVector::from_vec(vec![0.0, 0.0]), sign: 1 },
-            IntersectionPoint { point: DVector::from_vec(vec![1.0, 0.0]), sign: -1 },
-            IntersectionPoint { point: DVector::from_vec(vec![2.0, 0.0]), sign: 1 },
+            IntersectionPoint {
+                point: DVector::from_vec(vec![0.0, 0.0]),
+                sign: 1,
+            },
+            IntersectionPoint {
+                point: DVector::from_vec(vec![1.0, 0.0]),
+                sign: -1,
+            },
+            IntersectionPoint {
+                point: DVector::from_vec(vec![2.0, 0.0]),
+                sign: 1,
+            },
         ];
         assert_eq!(intersection_number(&pts), 1);
     }
